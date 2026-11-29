@@ -28,6 +28,7 @@ public class TenantFilter extends OncePerRequestFilter {
         return path.startsWith("/api/auth/")
                 || path.startsWith("/api/system/")
                 || path.startsWith("/api/oa/")
+                || path.equals("/api/approval-center/tasks") || path.startsWith("/api/approval-center/tasks/")
                 || path.startsWith("/api/app/system/")
                 || path.startsWith("/api/public/onboarding/forms/")
                 || path.startsWith("/actuator/");

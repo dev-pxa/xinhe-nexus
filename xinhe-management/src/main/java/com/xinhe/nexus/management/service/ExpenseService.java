@@ -492,7 +492,7 @@ public class ExpenseService {
                 && (claim.get("currentReviewerId") == null || ((Number) claim.get("currentReviewerId")).longValue() == user.id());
     }
 
-    private boolean canFinalApprove(ManagementUser user) {
+    boolean canFinalApprove(ManagementUser user) {
         return user.roles().contains("COMPANY_ADMIN") || user.roles().contains("PLATFORM_ADMIN")
                 || user.permissions().contains("*") || user.permissions().contains("oa:expense:approve");
     }

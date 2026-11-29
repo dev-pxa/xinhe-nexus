@@ -74,6 +74,10 @@ public class CrmSalesService {
     public Map<String,Object> order(ManagementUser u,long id) {
         require(u,"crm:sales-order:view");
         ensureOrderVisible(u,id);
+        return orderDetail(u,id);
+    }
+
+    Map<String,Object> orderDetail(ManagementUser u,long id) {
         List<Map<String,Object>> rows=db.queryForList("""
             SELECT o.id,o.application_no applicationNo,o.customer_id customerId,o.customer_name_snapshot customerName,
                    o.phone_snapshot phone,o.shipping_address_snapshot shippingAddress,o.salesperson_user_id salespersonUserId,
@@ -147,7 +151,7 @@ public class CrmSalesService {
         }
         if(!canManageOrder(u,id))throw new ManagementException(HttpStatus.FORBIDDEN,"你不是该销售人员组织链上的负责人，无权审批此订单");
         String safeOpinion=sanitizeRichText(opinion);
-        if(!approve){db.update("UPDATE crm_sales_order SET approval_status='REJECTED',approval_comment=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,u.id(),u.companyId(),id);log(u,id,"REJECT","PENDING_APPROVAL","REJECTED",safeOpinion);return order(u,id);}
+        if(!approve){db.update("UPDATE crm_sales_order SET approval_status='REJECTED',approval_comment=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,u.id(),u.companyId(),id);log(u,id,"REJECT","PENDING_APPROVAL","REJECTED",safeOpinion);return orderDetail(u,id);}
         String orderNo="SO-"+String.format("%08d",nextNumber(u.companyId(),"SALES_ORDER"));
         GeneratedKeyHolder key=new GeneratedKeyHolder();
         db.update(c->{var ps=c.prepareStatement("INSERT INTO erp_sales_fulfillment_order(company_id,crm_sales_order_id,order_no,customer_id,customer_name_snapshot,phone_snapshot,shipping_address_snapshot,salesperson_user_id,total_amount,remark,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",Statement.RETURN_GENERATED_KEYS);ps.setLong(1,u.companyId());ps.setLong(2,id);ps.setString(3,orderNo);if(order.get("customer_id")==null)ps.setNull(4,java.sql.Types.BIGINT);else ps.setLong(4,((Number)order.get("customer_id")).longValue());ps.setString(5,(String)order.get("customer_name_snapshot"));ps.setString(6,(String)order.get("phone_snapshot"));ps.setString(7,(String)order.get("shipping_address_snapshot"));ps.setLong(8,((Number)order.get("salesperson_user_id")).longValue());ps.setBigDecimal(9,(BigDecimal)order.get("total_amount"));ps.setString(10,(String)order.get("remark"));ps.setLong(11,u.id());ps.setLong(12,u.id());return ps;},key);
@@ -174,7 +178,7 @@ public class CrmSalesService {
         return "(o.salesperson_user_id="+u.id()+" OR "+salesOrderManagerScope(u)+")";
     }
     /** 直属审批人及销售人员所在组织链上的所有负责人均可查看和审批。 */
-    private String salesOrderManagerScope(ManagementUser u){
+    String salesOrderManagerScope(ManagementUser u){
         if(admin(u))return "1=1";
         return "(o.approver_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position op JOIN sys_position opos ON opos.id=op.position_id JOIN sys_org_unit emporg ON emporg.id=opos.org_unit_id JOIN sys_org_unit mgrorg ON mgrorg.company_id=emporg.company_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%') WHERE op.company_id=o.company_id AND op.user_id=o.salesperson_user_id AND op.deleted_at IS NULL AND (mgrorg.manager_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position mp WHERE mp.company_id=mgrorg.company_id AND mp.user_id="+u.id()+" AND mp.position_id=mgrorg.manager_position_id AND mp.status='ENABLED' AND mp.deleted_at IS NULL))))";
     }

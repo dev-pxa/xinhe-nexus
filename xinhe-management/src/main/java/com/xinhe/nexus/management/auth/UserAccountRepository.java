@@ -137,6 +137,24 @@ public class UserAccountRepository {
                 current.id(), current.authVersion(), current.companyId());
     }
 
+    /** All active memberships of this identity, including legacy multi-company user records. */
+    public List<ManagementUser> approvalAccounts(ManagementUser current) {
+        if (current.companyId() == null) return List.of();
+        var memberships = jdbcTemplate.query("""
+                SELECT DISTINCT t.id, m.company_id FROM sys_user s
+                JOIN sys_user t ON (t.id=s.id OR t.account_link_id=s.account_link_id)
+                JOIN sys_user_company m ON m.user_id=t.id AND m.status='ENABLED' AND m.deleted_at IS NULL
+                JOIN sys_company c ON c.id=m.company_id AND c.status='ENABLED' AND c.deleted_at IS NULL
+                WHERE s.id=? AND s.auth_version=? AND s.status='ENABLED' AND s.deleted_at IS NULL
+                AND t.user_type='COMPANY_USER' AND t.status='ENABLED' AND t.deleted_at IS NULL
+                ORDER BY m.company_id,t.id
+                """, (rs, row) -> new long[]{rs.getLong(1), rs.getLong(2)}, current.id(), current.authVersion());
+        return memberships.stream().map(key -> {
+            var account = findById(key[0]);
+            return account == null ? null : toManagementUser(account, key[1]);
+        }).filter(java.util.Objects::nonNull).toList();
+    }
+
     public boolean canSwitch(ManagementUser source, ManagementUser target) {
         return Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
                 SELECT EXISTS (
