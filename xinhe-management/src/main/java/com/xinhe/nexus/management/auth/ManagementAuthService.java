@@ -5,8 +5,15 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 import java.util.UUID;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import com.xinhe.nexus.management.auth.UserAccountRepository.SwitchAccount;
+import com.xinhe.nexus.management.service.ManagementException;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseCookie;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -16,6 +23,16 @@ import org.springframework.stereotype.Service;
 public class ManagementAuthService {
     private static final Duration DEFAULT_SESSION_TTL = Duration.ofHours(12);
     private static final Duration REMEMBERED_SESSION_TTL = Duration.ofDays(30);
+
+    private static final String REMEMBERED_SESSION_SUFFIX = ":remember";
+    private static final DefaultRedisScript<Long> ROTATE_SESSION = new DefaultRedisScript<>("""
+            if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+            local ttl = redis.call('PTTL', KEYS[1])
+            if ttl <= 0 then return 0 end
+            redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl)
+            redis.call('DEL', KEYS[1])
+            return ttl
+            """, Long.class);
 
     private final StringRedisTemplate redisTemplate;
     private final UserAccountRepository userAccountRepository;
@@ -36,38 +53,125 @@ public class ManagementAuthService {
     }
 
     public LoginResult authenticate(LoginRequest request, HttpServletRequest servletRequest, HttpServletResponse response) {
-        if (request == null || request.username() == null || request.password() == null) {
-            return new LoginResult(null, "请输入用户名或手机号和密码");
+        if (request == null || request.password() == null || request.password().isBlank()) {
+            return new LoginResult(null, "请输入密码");
         }
-        String username = request.username().trim();
-        if (username.isBlank()) return new LoginResult(null, "请输入用户名或手机号");
-        if (request.password().isBlank()) return new LoginResult(null, "请输入密码");
-        UserAccount account = UserPhone.isMobile(username)
-                ? userAccountRepository.findByPhone(username)
-                : userAccountRepository.findByUsername(username);
-        if (account == null) {
-            return new LoginResult(null, "账号或密码错误");
+        boolean legacyPhoneOnly = request.identifier() == null && request.phone() != null;
+        String identifier = request.identifier() != null ? request.identifier()
+                : (legacyPhoneOnly ? request.phone() : request.username());
+        if (identifier == null || identifier.isBlank()) return new LoginResult(null, "请输入登录账号");
+        identifier = identifier.strip();
+        List<UserAccount> accounts;
+        if (UserPhone.isMobile(identifier)) {
+            accounts = userAccountRepository.findByPhone(identifier);
+        } else if (!legacyPhoneOnly) {
+            UserAccount administrator = userAccountRepository.findByUsername(identifier);
+            accounts = administrator == null ? List.of() : List.of(administrator);
+        } else {
+            return new LoginResult(null, "当前用户不存在");
         }
-        if (!"ENABLED".equals(account.status())) {
-            return new LoginResult(null, "账号或密码错误");
+        if (accounts.isEmpty()) return new LoginResult(null, "当前用户不存在");
+
+        var choices = new ArrayList<ManagementUser>();
+        boolean verified = false;
+        // Accounts created through the platform share a hash. Verify each distinct hash once.
+        var verifiedHashes = new java.util.HashMap<String, Boolean>();
+        for (UserAccount account : accounts) {
+            if (!verifiedHashes.computeIfAbsent(account.passwordHash(),
+                    hash -> passwordEncoder.matches(request.password(), hash))) continue;
+            verified = true;
+            if (!"ENABLED".equals(account.status())) continue;
+            ManagementUser user = userAccountRepository.toManagementUser(account);
+            if (user != null) choices.add(user);
         }
-        if (!passwordEncoder.matches(request.password(), account.passwordHash())) {
-            userAccountRepository.recordLoginFailure(account.id());
-            return new LoginResult(null, "账号或密码错误");
+        if (!verified) {
+            userAccountRepository.recordLoginFailure(accounts.getFirst().id());
+            return new LoginResult(null, "密码错误");
         }
-        ManagementUser user = userAccountRepository.toManagementUser(account);
-        if (user == null) {
-            return new LoginResult(null, "账号信息异常，请联系管理员");
+        if (choices.isEmpty()) return new LoginResult(null, "暂无可登录的账号，请联系管理员");
+        boolean remember = Boolean.TRUE.equals(request.remember());
+        if (choices.size() == 1) return signIn(choices.getFirst(), remember, servletRequest, response);
+
+        String ticket = UUID.randomUUID().toString();
+        String candidates = choices.stream().map(this::sessionValue).collect(Collectors.joining(","));
+        redisTemplate.opsForValue().set("xinhe:login-choice:" + ticket,
+                remember + ";" + candidates, Duration.ofMinutes(5));
+        return new LoginResult(null, null, ticket, choices.stream()
+                .map(user -> new CompanyChoice(user.id(), user.companyName())).toList());
+    }
+
+    public LoginResult selectCompany(String ticket, long accountId, HttpServletRequest request,
+                                     HttpServletResponse response) {
+        if (ticket == null || !ticket.matches("[a-f0-9-]{36}")) return invalidChoice();
+        String selection = redisTemplate.opsForValue().getAndDelete("xinhe:login-choice:" + ticket);
+        if (selection == null) return invalidChoice();
+        String[] parts = selection.split(";", 2);
+        for (String candidate : parts[1].split(",")) {
+            if (!candidate.startsWith(accountId + ":")) continue;
+            ManagementUser user = restoreSession(candidate);
+            if (user != null) return signIn(user, Boolean.parseBoolean(parts[0]), request, response);
         }
-        Duration ttl = Boolean.TRUE.equals(request.remember()) ? REMEMBERED_SESSION_TTL : DEFAULT_SESSION_TTL;
+        return invalidChoice();
+    }
+
+    private LoginResult invalidChoice() {
+        return new LoginResult(null, "登录选择已失效，请重新登录");
+    }
+
+    private String sessionValue(ManagementUser user) {
+        return user.id() + ":" + user.authVersion() + ":" + (user.companyId() == null ? 0 : user.companyId());
+    }
+
+    private LoginResult signIn(ManagementUser user, boolean remember, HttpServletRequest servletRequest,
+                               HttpServletResponse response) {
+        Duration ttl = remember ? REMEMBERED_SESSION_TTL : DEFAULT_SESSION_TTL;
         String token = UUID.randomUUID().toString().replace("-", "");
         redisTemplate.opsForValue().set(
                 AuthConstants.SESSION_KEY_PREFIX + token,
-                account.id() + ":" + account.authVersion(), ttl);
-        userAccountRepository.recordLoginSuccess(account.id());
+                sessionValue(user) + (remember ? REMEMBERED_SESSION_SUFFIX : ""), ttl);
+        userAccountRepository.recordLoginSuccess(user.id());
         response.addHeader(HttpHeaders.SET_COOKIE,
-                sessionCookie(token, ttl, Boolean.TRUE.equals(request.remember()), servletRequest.isSecure()).toString());
+                sessionCookie(token, ttl, remember, servletRequest.isSecure()).toString());
         return new LoginResult(user, null);
+    }
+
+    public List<SwitchAccount> switchAccounts(ManagementUser current) {
+        return userAccountRepository.switchAccounts(current);
+    }
+
+    public ManagementUser switchAccount(ManagementUser current, long accountId, long companyId,
+                                        HttpServletRequest request, HttpServletResponse response) {
+        if (accountId == current.id() || !switchAccounts(current).stream().anyMatch(
+                account -> account.accountId() == accountId && Long.valueOf(companyId).equals(account.companyId()))) {
+            throw new ManagementException(HttpStatus.FORBIDDEN, "该公司账号暂不可切换");
+        }
+        UserAccount account = userAccountRepository.findById(accountId);
+        ManagementUser target = account == null || !"ENABLED".equals(account.status())
+                ? null : userAccountRepository.toManagementUser(account, companyId);
+        // Verify the source and target are still linked for the same authentication versions.
+        if (target == null || !userAccountRepository.canSwitch(current, target)) {
+            throw new ManagementException(HttpStatus.FORBIDDEN, "该公司账号暂不可切换");
+        }
+
+        String oldToken = resolveToken(request);
+        if (oldToken == null || oldToken.isBlank()) throw expiredSwitch();
+        String oldKey = AuthConstants.SESSION_KEY_PREFIX + oldToken;
+        String oldValue = redisTemplate.opsForValue().get(oldKey);
+        String expected = sessionValue(current);
+        boolean remembered = (expected + REMEMBERED_SESSION_SUFFIX).equals(oldValue);
+        if (!remembered && !expected.equals(oldValue)) throw expiredSwitch();
+
+        String nextToken = UUID.randomUUID().toString().replace("-", "");
+        Long ttl = redisTemplate.execute(ROTATE_SESSION, List.of(oldKey, AuthConstants.SESSION_KEY_PREFIX + nextToken),
+                oldValue, sessionValue(target) + (remembered ? REMEMBERED_SESSION_SUFFIX : ""));
+        if (ttl == null || ttl <= 0) throw expiredSwitch();
+        response.addHeader(HttpHeaders.SET_COOKIE, sessionCookie(nextToken, Duration.ofMillis(ttl),
+                remembered || ttl > DEFAULT_SESSION_TTL.toMillis(), request.isSecure()).toString());
+        return target;
+    }
+
+    private ManagementException expiredSwitch() {
+        return new ManagementException(HttpStatus.UNAUTHORIZED, "登录已过期，请重新登录");
     }
 
     public ManagementUser currentUser(HttpServletRequest request) {
@@ -79,24 +183,38 @@ public class ManagementAuthService {
         if (session == null) {
             return null;
         }
-        String[] parts = session.split(":", 2);
-        if (parts.length != 2) {
-            return null;
-        }
+        ManagementUser user = restoreSession(session);
+        if (user == null) redisTemplate.delete(AuthConstants.SESSION_KEY_PREFIX + token);
+        return user;
+    }
+
+    private ManagementUser restoreSession(String session) {
+        String[] parts = session.split(":", 4);
+        if (parts.length < 3) return null;
         try {
+            long companyId = Long.parseLong(parts[2]);
             UserAccount account = userAccountRepository.findById(Long.parseLong(parts[0]));
             if (account == null || !"ENABLED".equals(account.status())
-                    || account.authVersion() != Long.parseLong(parts[1])) {
-                redisTemplate.delete(AuthConstants.SESSION_KEY_PREFIX + token);
-                return null;
-            }
-            return userAccountRepository.toManagementUser(account);
+                    || account.authVersion() != Long.parseLong(parts[1])) return null;
+            ManagementUser user = userAccountRepository.toManagementUser(account, companyId == 0 ? null : companyId);
+            return user != null && (companyId != 0 || user.companyId() == null) ? user : null;
         } catch (NumberFormatException ignored) {
             return null;
         }
     }
 
+    public static String accountContext(ManagementUser user) {
+        return user.id() + ":" + (user.companyId() == null ? 0 : user.companyId());
+    }
+
     public void logout(HttpServletRequest request, HttpServletResponse response) {
+        String expected = request.getHeader("X-Xinhe-Account");
+        if (expected != null) {
+            ManagementUser user = currentUser(request);
+            if (user != null && !expected.equals(accountContext(user))) {
+                throw new ManagementException(HttpStatus.CONFLICT, "登录账号已切换，请刷新页面后继续");
+            }
+        }
         String token = resolveToken(request);
         if (token != null && !token.isBlank()) {
             redisTemplate.delete(AuthConstants.SESSION_KEY_PREFIX + token);
@@ -111,7 +229,7 @@ public class ManagementAuthService {
         return userAccountRepository.findProfile(userId);
     }
 
-    public ManagementUser updateProfile(long userId, String displayName, String phone, String email) {
+    public ManagementUser updateProfile(long userId, Long companyId, String displayName, String phone, String email) {
         String normalizedName = requireText(displayName, "姓名", 64);
         String normalizedPhone = optionalText(phone, "手机号", 32);
         String normalizedEmail = optionalText(email, "邮箱", 128);
@@ -121,7 +239,7 @@ public class ManagementAuthService {
         }
         userAccountRepository.updateProfile(userId, normalizedName, normalizedPhone, normalizedEmail);
         UserAccount account = userAccountRepository.findById(userId);
-        return account == null ? null : userAccountRepository.toManagementUser(account);
+        return account == null ? null : userAccountRepository.toManagementUser(account, companyId);
     }
 
     public boolean changePassword(
@@ -139,15 +257,20 @@ public class ManagementAuthService {
             return false;
         }
         PasswordPolicy.validate(newPassword);
-        userAccountRepository.updatePassword(userId, passwordEncoder.encode(newPassword));
-        return true;
+        return userAccountRepository.updatePassword(userId, account.passwordHash(), passwordEncoder.encode(newPassword));
     }
 
     public void validatePassword(String password) {
         PasswordPolicy.validate(password);
     }
 
-    public record LoginResult(ManagementUser user, String message) {
+    public record CompanyChoice(long accountId, String companyName) {
+    }
+
+    public record LoginResult(ManagementUser user, String message, String ticket, List<CompanyChoice> companies) {
+        public LoginResult(ManagementUser user, String message) {
+            this(user, message, null, List.of());
+        }
     }
 
     private String requireText(String value, String label, int maxLength) {

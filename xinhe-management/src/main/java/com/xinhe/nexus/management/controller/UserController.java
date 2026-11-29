@@ -3,6 +3,8 @@ package com.xinhe.nexus.management.controller;
 import com.xinhe.nexus.common.api.ApiResponse;
 import com.xinhe.nexus.management.auth.AuthConstants;
 import com.xinhe.nexus.management.auth.ManagementUser;
+import com.xinhe.nexus.management.service.ManagementDtos.CrossCompanyCreate;
+import com.xinhe.nexus.management.service.ManagementDtos.CrossCompanyPhoneChange;
 import com.xinhe.nexus.management.service.ManagementDtos.ResetPassword;
 import com.xinhe.nexus.management.service.ManagementDtos.UserCreate;
 import com.xinhe.nexus.management.service.ManagementDtos.UserPermissions;
@@ -46,6 +48,27 @@ public class UserController {
             @RequestBody UserCreate body
     ) {
         return ApiResponse.success(service.createUser(user, body));
+    }
+
+    @GetMapping("/cross-company")
+    public ApiResponse<List<Map<String, Object>>> crossCompanyAccounts(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user, @RequestParam String phone) {
+        return ApiResponse.success(service.crossCompanyAccounts(user, phone));
+    }
+
+    @PostMapping("/cross-company")
+    public ApiResponse<Map<String, Object>> createCrossCompanyAccount(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @RequestBody CrossCompanyCreate body) {
+        return ApiResponse.success(service.createCrossCompanyAccount(user, body));
+    }
+
+    @PutMapping("/cross-company/phone")
+    public ApiResponse<Void> changeCrossCompanyPhone(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @RequestBody CrossCompanyPhoneChange body) {
+        service.changeCrossCompanyPhone(user, body.phone(), body.sourceUserId(), body.newPhone());
+        return ApiResponse.success(null);
     }
 
     @PutMapping("/{id}")

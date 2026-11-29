@@ -83,8 +83,20 @@ public class EmployeeOnboardingService {
                 LEFT JOIN sys_user_company uc ON uc.user_id=ep.user_id AND uc.company_id=ep.company_id
                 WHERE i.company_id=? AND (? IS NULL OR i.status=?)
                   AND uc.deleted_at IS NULL AND ep.deleted_at IS NULL
-                ORDER BY i.created_at DESC
-                """, actor.companyId(), status, status);
+                UNION ALL
+                SELECT -CAST(ep.id AS SIGNED), ep.candidate_name, o.id, o.org_name, p.id, p.position_name,
+                       'SUBMITTED', NULL, ep.submitted_at, ep.created_at, ep.id, 'CREATED'
+                FROM hr_employee_profile ep
+                JOIN sys_user_company uc ON uc.user_id=ep.user_id AND uc.company_id=ep.company_id
+                    AND uc.deleted_at IS NULL
+                LEFT JOIN sys_user_position up ON up.user_id=ep.user_id AND up.company_id=ep.company_id
+                    AND up.status='ENABLED' AND up.deleted_at IS NULL
+                LEFT JOIN sys_position p ON p.id=up.position_id AND p.company_id=ep.company_id
+                LEFT JOIN sys_org_unit o ON o.id=p.org_unit_id AND o.company_id=ep.company_id
+                WHERE ep.company_id=? AND ep.deleted_at IS NULL AND ep.source_profile_id IS NOT NULL
+                  AND (? IS NULL OR ?='SUBMITTED')
+                ORDER BY createdAt DESC
+                """, actor.companyId(), status, status, actor.companyId(), status, status);
     }
 
     @Transactional
@@ -141,13 +153,10 @@ public class EmployeeOnboardingService {
         Map<String, Object> row = findPending(token);
         validateSubmit(input);
         long invitationId = ((Number) row.get("id")).longValue();
-        String username = required(input.username(), "用户名");
-        if (!username.matches("^[A-Za-z][A-Za-z0-9_.-]{2,63}$")) throw bad("用户名须以字母开头，长度为3-64位");
-        if (count("SELECT COUNT(*) FROM sys_user WHERE username=? AND deleted_at IS NULL", username) > 0) throw conflict("用户名已存在，请更换");
         String phone = UserPhone.validate(db, input.phone(), null);
         long companyId = ((Number) row.get("companyId")).longValue();
         String name = (String) row.get("candidateName");
-        long userId = insert("INSERT INTO sys_user(username,password_hash,display_name,user_type,status,must_change_password,phone,email) VALUES(?,?,?,'COMPANY_USER','ENABLED',0,?,?)", username, passwordEncoder.encode(input.password()), name, phone, trim(input.email()));
+        long userId = insert("INSERT INTO sys_user(password_hash,display_name,user_type,status,must_change_password,phone,email) VALUES(?,?,'COMPANY_USER','ENABLED',0,?,?)", passwordEncoder.encode(input.password()), name, phone, trim(input.email()));
         db.update("INSERT INTO sys_user_company(user_id,company_id,is_company_admin,status) VALUES(?,?,0,'ENABLED')", userId, companyId);
         long positionId = ((Number) row.get("positionId")).longValue();
         db.update("INSERT INTO sys_user_position(company_id,user_id,position_id,status) VALUES(?,?,?,'ENABLED')", companyId, userId, positionId);
@@ -159,7 +168,7 @@ public class EmployeeOnboardingService {
         }
         int changed = db.update("UPDATE hr_onboarding_invitation SET status='SUBMITTED',submitted_at=NOW(),updated_at=NOW() WHERE id=? AND status='PENDING'", invitationId);
         if (changed != 1) throw conflict("表单已提交或已失效");
-        return Map.of("profileId", profileId, "userId", userId, "username", username, "status", "SUBMITTED");
+        return Map.of("profileId", profileId, "userId", userId, "status", "SUBMITTED");
     }
 
     public Map<String, Object> detail(ManagementUser actor, long id) {
@@ -170,12 +179,13 @@ public class EmployeeOnboardingService {
                        ep.address_ciphertext AS address,ep.emergency_contact_name AS emergencyContactName,
                        ep.emergency_contact_relation AS emergencyContactRelation,
                        ep.emergency_contact_phone AS emergencyContactPhone,ep.status,ep.submitted_at AS submittedAt,
-                       u.username,o.org_name AS departmentName,p.position_name AS positionName
+                       o.org_name AS departmentName,p.position_name AS positionName
                 FROM hr_employee_profile ep
-                LEFT JOIN sys_user u ON u.id=ep.user_id
-                JOIN hr_onboarding_invitation i ON i.id=ep.invitation_id
-                JOIN sys_org_unit o ON o.id=i.department_id
-                JOIN sys_position p ON p.id=i.position_id
+                LEFT JOIN hr_onboarding_invitation i ON i.id=ep.invitation_id
+                LEFT JOIN sys_user_position up ON up.user_id=ep.user_id AND up.company_id=ep.company_id
+                    AND up.status='ENABLED' AND up.deleted_at IS NULL
+                LEFT JOIN sys_position p ON p.id=COALESCE(up.position_id,i.position_id) AND p.company_id=ep.company_id
+                LEFT JOIN sys_org_unit o ON o.id=COALESCE(p.org_unit_id,i.department_id) AND o.company_id=ep.company_id
                 LEFT JOIN sys_user_company uc ON uc.user_id=ep.user_id AND uc.company_id=ep.company_id
                 WHERE ep.company_id=? AND ep.id=? AND uc.deleted_at IS NULL AND ep.deleted_at IS NULL
                 """, actor.companyId(), id);

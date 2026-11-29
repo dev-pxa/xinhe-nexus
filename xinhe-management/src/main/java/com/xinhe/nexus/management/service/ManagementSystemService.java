@@ -4,6 +4,7 @@ import com.xinhe.nexus.management.auth.ManagementUser;
 import com.xinhe.nexus.management.auth.UserPhone;
 import com.xinhe.nexus.management.auth.PasswordPolicy;
 import com.xinhe.nexus.management.service.ManagementDtos.CompanyCreate;
+import com.xinhe.nexus.management.service.ManagementDtos.CrossCompanyCreate;
 import com.xinhe.nexus.management.service.ManagementDtos.CompanyUpdate;
 import com.xinhe.nexus.management.service.ManagementDtos.OrgSave;
 import com.xinhe.nexus.management.service.ManagementDtos.PositionPermissions;
@@ -71,6 +72,7 @@ public class ManagementSystemService {
     public Map<String, Object> createCompany(ManagementUser actor, CompanyCreate body) {
         requirePlatform(actor);
         String name = required(body.companyName(), "公司名称");
+        String adminPhone = UserPhone.validate(jdbcTemplate, body.administratorPhone(), null);
         int channelLevel = 1;
         if (body.upstreamCompanyId() != null) {
             Integer parentLevel = jdbcTemplate.queryForObject(
@@ -100,9 +102,9 @@ public class ManagementSystemService {
         createRootOrganization(companyId, code, name, actor.id());
         long adminId = insertAndReturnId("""
                 INSERT INTO sys_user
-                    (username, password_hash, display_name, user_type, status, must_change_password, created_by)
-                VALUES (?, ?, ?, 'COMPANY_USER', 'ENABLED', 1, ?)
-                """, code, passwordEncoder.encode(code), name + "管理员", actor.id());
+                    (username, password_hash, display_name, user_type, status, must_change_password, created_by, username_login_enabled, phone)
+                VALUES (?, ?, ?, 'COMPANY_USER', 'ENABLED', 1, ?, 1, ?)
+                """, code, passwordEncoder.encode(code), name + "管理员", actor.id(), adminPhone);
         jdbcTemplate.update("""
                 INSERT INTO sys_user_company
                     (user_id, company_id, is_company_admin, status, created_by)
@@ -115,6 +117,7 @@ public class ManagementSystemService {
         result.put("companyName", name);
         result.put("channelLevel", channelLevel);
         result.put("administratorUsername", code);
+        if (adminPhone != null) result.put("administratorPhone", adminPhone);
         result.put("initialPassword", code);
         return result;
     }
@@ -338,7 +341,9 @@ public class ManagementSystemService {
         long companyId = resolveCompany(actor, requestedCompanyId);
         String search = keyword == null || keyword.isBlank() ? "%" : "%" + keyword.trim() + "%";
         return jdbcTemplate.queryForList("""
-                SELECT u.id, u.username, u.display_name AS displayName, u.phone, u.email,
+                SELECT u.id, u.display_name AS displayName, u.phone, u.email,
+                       EXISTS(SELECT 1 FROM sys_user peer WHERE peer.phone=u.phone
+                           AND peer.id<>u.id AND peer.deleted_at IS NULL) AS phoneLocked,
                        u.status, u.must_change_password AS mustChangePassword,
                        u.last_login_at AS lastLoginAt, u.version,
                        uc.company_id AS companyId, c.company_name AS companyName,
@@ -352,27 +357,25 @@ public class ManagementSystemService {
                     AND up.status = 'ENABLED' AND up.deleted_at IS NULL
                 LEFT JOIN sys_position p ON p.id = up.position_id AND p.deleted_at IS NULL
                 WHERE uc.company_id = ? AND u.deleted_at IS NULL
-                  AND (u.username LIKE ? OR u.display_name LIKE ? OR COALESCE(u.phone, '') LIKE ?)
-                GROUP BY u.id, u.username, u.display_name, u.phone, u.email, u.status,
+                  AND (u.display_name LIKE ? OR COALESCE(u.phone, '') LIKE ?)
+                GROUP BY u.id, u.display_name, u.phone, u.email, u.status,
                          u.must_change_password, u.last_login_at, u.version,
                          uc.company_id, c.company_name, uc.is_company_admin
                 ORDER BY uc.is_company_admin DESC, u.created_at
-                """, companyId, search, search, search);
+                """, companyId, search, search);
     }
 
     @Transactional
     public Map<String, Object> createUser(ManagementUser actor, UserCreate body) {
         requireManager(actor, "system:user:create");
         long companyId = resolveCompany(actor, body.companyId());
-        String username = required(body.username(), "用户名");
         String phone = UserPhone.validate(jdbcTemplate, required(body.phone(), "手机号"), null);
-        if (UserPhone.isMobile(username)) throw badRequest("用户名不能使用手机号格式");
         long userId = insertAndReturnId("""
                 INSERT INTO sys_user
-                    (username, password_hash, display_name, user_type, phone, email,
+                    (password_hash, display_name, user_type, phone, email,
                      status, must_change_password, created_by)
-                VALUES (?, ?, ?, 'COMPANY_USER', ?, ?, 'ENABLED', 1, ?)
-                """, username, passwordEncoder.encode(DEFAULT_USER_PASSWORD), required(body.displayName(), "用户姓名"),
+                VALUES (?, ?, 'COMPANY_USER', ?, ?, 'ENABLED', 1, ?)
+                """, passwordEncoder.encode(DEFAULT_USER_PASSWORD), required(body.displayName(), "用户姓名"),
                 phone, trim(body.email()), actor.id());
         jdbcTemplate.update("""
                 INSERT INTO sys_user_company
@@ -381,7 +384,114 @@ public class ManagementSystemService {
                 """, userId, companyId, body.companyAdmin() ? 1 : 0, actor.id());
         replaceUserPosition(actor, companyId, userId, new UserPosition(body.positionId()));
         audit(actor, companyId, "USER", "CREATE", userId);
-        return Map.of("id", userId, "username", username);
+        return Map.of("id", userId);
+    }
+
+    public List<Map<String, Object>> crossCompanyAccounts(ManagementUser actor, String phone) {
+        requirePlatform(actor);
+        return jdbcTemplate.queryForList("""
+                SELECT u.id AS userId, u.display_name AS displayName, u.phone, u.email,
+                       c.id AS companyId, c.company_name AS companyName, c.status AS companyStatus,
+                       CASE WHEN uc.status='ENABLED' THEN u.status ELSE 'DISABLED' END AS status,
+                       p.position_name AS positionName, o.org_name AS departmentName,
+                       ep.id AS profileId
+                FROM sys_user u
+                JOIN sys_user_company uc ON uc.user_id=u.id AND uc.deleted_at IS NULL
+                JOIN sys_company c ON c.id=uc.company_id AND c.deleted_at IS NULL
+                LEFT JOIN sys_user_position up ON up.user_id=u.id AND up.company_id=c.id
+                    AND up.status='ENABLED' AND up.deleted_at IS NULL
+                LEFT JOIN sys_position p ON p.id=up.position_id AND p.company_id=c.id AND p.deleted_at IS NULL
+                LEFT JOIN sys_org_unit o ON o.id=p.org_unit_id AND o.company_id=c.id AND o.deleted_at IS NULL
+                LEFT JOIN hr_employee_profile ep ON ep.user_id=u.id AND ep.company_id=c.id AND ep.deleted_at IS NULL
+                WHERE u.phone=? AND u.user_type='COMPANY_USER' AND u.deleted_at IS NULL
+                ORDER BY c.company_name, u.id
+                """, UserPhone.normalize(phone));
+    }
+
+    @Transactional
+    public Map<String, Object> createCrossCompanyAccount(ManagementUser actor, CrossCompanyCreate body) {
+        requirePlatform(actor);
+        UserPhone.lock(jdbcTemplate);
+        String phone = UserPhone.normalize(body.phone());
+        var company = jdbcTemplate.queryForList("""
+                SELECT id FROM sys_company WHERE id=? AND status='ENABLED' AND deleted_at IS NULL FOR UPDATE
+                """, body.companyId());
+        if (company.isEmpty()) throw badRequest("请选择已启用的目标公司");
+        var source = jdbcTemplate.queryForList("""
+                SELECT u.id FROM sys_user u JOIN sys_user_company uc ON uc.user_id=u.id
+                WHERE u.id=? AND u.phone=? AND u.user_type='COMPANY_USER' AND u.deleted_at IS NULL
+                  AND uc.company_id=? AND uc.deleted_at IS NULL FOR UPDATE
+                """, body.sourceUserId(), phone, body.sourceCompanyId());
+        if (source.isEmpty()) throw badRequest("来源账号已变更，请重新查询");
+        var duplicates = jdbcTemplate.queryForList("""
+                SELECT u.id FROM sys_user u JOIN sys_user_company uc ON uc.user_id=u.id
+                WHERE u.phone=? AND u.deleted_at IS NULL AND uc.company_id=? AND uc.deleted_at IS NULL FOR UPDATE
+                """, phone, body.companyId());
+        if (!duplicates.isEmpty()) throw new ManagementException(HttpStatus.CONFLICT, "该人员在目标公司已有账号");
+        var profiles = jdbcTemplate.queryForList("""
+                SELECT id FROM hr_employee_profile WHERE user_id=? AND company_id=? AND deleted_at IS NULL FOR UPDATE
+                """, Long.class, body.sourceUserId(), body.sourceCompanyId());
+        Long sourceProfileId = profiles.isEmpty() ? null : profiles.getFirst();
+        if (!java.util.Objects.equals(sourceProfileId, body.sourceProfileId())) {
+            throw new ManagementException(HttpStatus.CONFLICT, "来源档案已变更，请重新查询");
+        }
+
+        jdbcTemplate.update("UPDATE sys_user SET account_link_id=COALESCE(account_link_id, id) WHERE id=?",
+                body.sourceUserId());
+        long userId = insertAndReturnId("""
+                INSERT INTO sys_user(password_hash, display_name, user_type, phone, email,
+                    status, must_change_password, created_by, account_link_id)
+                SELECT password_hash, display_name, 'COMPANY_USER', phone, email,
+                    'ENABLED', must_change_password, ?, account_link_id
+                FROM sys_user WHERE id=?
+                """, actor.id(), body.sourceUserId());
+        jdbcTemplate.update("""
+                INSERT INTO sys_user_company(user_id, company_id, is_company_admin, status, created_by)
+                VALUES (?, ?, ?, 'ENABLED', ?)
+                """, userId, body.companyId(), body.companyAdmin() ? 1 : 0, actor.id());
+        replaceUserPosition(actor, body.companyId(), userId, new UserPosition(body.positionId()));
+
+        if (sourceProfileId != null) {
+            long profileId = insertAndReturnId("""
+                    INSERT INTO hr_employee_profile(source_profile_id,user_id,company_id,candidate_name,gender,
+                        birth_date,id_type,id_number_ciphertext,id_number_hash,phone,email,address_ciphertext,
+                        emergency_contact_name,emergency_contact_relation,emergency_contact_phone,status)
+                    SELECT id,?,?,candidate_name,gender,birth_date,id_type,id_number_ciphertext,id_number_hash,
+                        phone,email,address_ciphertext,emergency_contact_name,emergency_contact_relation,
+                        emergency_contact_phone,'LOCKED'
+                    FROM hr_employee_profile WHERE id=?
+                    """, userId, body.companyId(), sourceProfileId);
+            jdbcTemplate.update("""
+                    INSERT INTO hr_employee_education(profile_id,start_month,end_month,education_level,school_name,sort_order)
+                    SELECT ?,start_month,end_month,education_level,school_name,sort_order
+                    FROM hr_employee_education WHERE profile_id=?
+                    """, profileId, sourceProfileId);
+        }
+        audit(actor, body.companyId(), "USER", "ADD_COMPANY_ACCOUNT", userId);
+        return Map.of("id", userId, "profileCopied", sourceProfileId != null);
+    }
+
+    @Transactional
+    public void changeCrossCompanyPhone(ManagementUser actor, String phone, long sourceUserId, String newPhone) {
+        requirePlatform(actor);
+        UserPhone.lock(jdbcTemplate);
+        String oldPhone = UserPhone.normalize(phone);
+        String nextPhone = UserPhone.validate(jdbcTemplate, UserPhone.normalize(newPhone), null);
+        var accounts = jdbcTemplate.queryForList("""
+                SELECT id FROM sys_user
+                WHERE phone=? AND user_type='COMPANY_USER' AND deleted_at IS NULL FOR UPDATE
+                """, Long.class, oldPhone);
+        if (!accounts.contains(sourceUserId)) throw badRequest("来源账号已变更，请重新查询");
+        for (long id : accounts) {
+            jdbcTemplate.update("""
+                    UPDATE sys_user SET phone=?, auth_version=auth_version+1, version=version+1, updated_by=? WHERE id=?
+                    """, nextPhone, actor.id(), id);
+            jdbcTemplate.update("UPDATE hr_employee_profile SET phone=? WHERE user_id=? AND deleted_at IS NULL",
+                    nextPhone, id);
+            var memberships = jdbcTemplate.queryForList(
+                    "SELECT company_id FROM sys_user_company WHERE user_id=? AND deleted_at IS NULL", Long.class, id);
+            for (long companyId : memberships) audit(actor, companyId, "USER", "CHANGE_LOGIN_PHONE", id);
+        }
     }
 
     @Transactional
@@ -553,12 +663,19 @@ public class ManagementSystemService {
         long companyId = userCompany(userId);
         resolveCompany(actor, companyId);
         validatePassword(body.newPassword());
+        UserPhone.lock(jdbcTemplate);
+        String phone = jdbcTemplate.queryForObject("SELECT phone FROM sys_user WHERE id=? AND deleted_at IS NULL FOR UPDATE",
+                String.class, userId);
+        if (phone != null && UserPhone.hasOtherAccount(jdbcTemplate, phone, userId) && !isPlatform(actor)) {
+            throw new ManagementException(HttpStatus.FORBIDDEN, "跨公司账号的密码请由本人或平台管理员重置");
+        }
         jdbcTemplate.update("""
-                UPDATE sys_user
-                SET password_hash = ?, must_change_password = 1, password_changed_at = NOW(),
-                    auth_version = auth_version + 1, version = version + 1, updated_by = ?
-                WHERE id = ? AND user_type = 'COMPANY_USER' AND deleted_at IS NULL
-                """, passwordEncoder.encode(body.newPassword()), actor.id(), userId);
+                UPDATE sys_user target JOIN sys_user source ON source.id=?
+                    AND (target.id=source.id OR (target.account_link_id=source.account_link_id AND target.phone=source.phone))
+                SET target.password_hash = ?, target.must_change_password = 1, target.password_changed_at = NOW(),
+                    target.auth_version = target.auth_version + 1, target.version = target.version + 1, target.updated_by = ?
+                WHERE target.user_type = 'COMPANY_USER' AND target.deleted_at IS NULL AND source.deleted_at IS NULL
+                """, userId, passwordEncoder.encode(body.newPassword()), actor.id());
         audit(actor, companyId, "USER", "RESET_PASSWORD", userId);
     }
 

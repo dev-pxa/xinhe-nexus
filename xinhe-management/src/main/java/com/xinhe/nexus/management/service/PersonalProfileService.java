@@ -57,7 +57,7 @@ public class PersonalProfileService {
         String name = trim(displayName);
         String normalizedPhone = UserPhone.validate(db, phone, ((Number) current.get("userId")).longValue());
         db.update("UPDATE hr_employee_profile SET candidate_name=?,phone=?,email=?,updated_at=NOW() WHERE user_id=? AND deleted_at IS NULL", name, normalizedPhone, trim(email), current.get("userId"));
-        db.update("UPDATE sys_user SET display_name=?,phone=?,email=?,version=version+1,updated_by=?,updated_at=NOW() WHERE id=? AND deleted_at IS NULL", name, normalizedPhone, trim(email), actor.id(), current.get("userId"));
+        db.update("UPDATE sys_user SET auth_version=auth_version+IF(phone <=> ?,0,1),display_name=?,phone=?,email=?,version=version+1,updated_by=?,updated_at=NOW() WHERE id=? AND deleted_at IS NULL", normalizedPhone, name, normalizedPhone, trim(email), actor.id(), current.get("userId"));
         Map<String, Object> updated = ownProfile(actor, profileId);
         log(actor, "UPDATE", profileId, current, updated);
         return updated;
@@ -151,7 +151,7 @@ public class PersonalProfileService {
             finalPhone = UserPhone.validate(db, finalPhone, userId);
             validateEmail(finalEmail);
             db.update("UPDATE hr_employee_profile SET candidate_name=?,phone=?,email=?,updated_at=NOW() WHERE id=?", finalName, finalPhone, finalEmail, profileId);
-            db.update("UPDATE sys_user SET display_name=?,phone=?,email=?,version=version+1,updated_by=?,updated_at=NOW() WHERE id=? AND deleted_at IS NULL", finalName, finalPhone, finalEmail, operatorId, userId);
+            db.update("UPDATE sys_user SET auth_version=auth_version+IF(phone <=> ?,0,1),display_name=?,phone=?,email=?,version=version+1,updated_by=?,updated_at=NOW() WHERE id=? AND deleted_at IS NULL", finalPhone, finalName, finalPhone, finalEmail, operatorId, userId);
             db.update("UPDATE hr_employee_profile SET candidate_name=?,phone=?,email=?,updated_at=NOW() WHERE user_id=? AND deleted_at IS NULL", finalName, finalPhone, finalEmail, userId);
         }
     }
@@ -212,7 +212,23 @@ public class PersonalProfileService {
     private ManagementException forbidden() { return new ManagementException(HttpStatus.FORBIDDEN, "没有人员档案操作权限"); }
     private ManagementException notFound(String message) { return new ManagementException(HttpStatus.NOT_FOUND, message); }
     private ManagementException bad(String message) { return new ManagementException(HttpStatus.BAD_REQUEST, message); }
-    private String profileSql() { return "SELECT ep.id,ep.user_id userId,ep.candidate_name candidateName,ep.gender,ep.birth_date birthDate,ep.id_type idType,ep.id_number_ciphertext idNumberCiphertext,ep.phone,ep.email,ep.address_ciphertext address,ep.emergency_contact_name emergencyContactName,ep.emergency_contact_relation emergencyContactRelation,ep.emergency_contact_phone emergencyContactPhone,ep.status,ep.submitted_at submittedAt,u.username,o.org_name departmentName,p.position_name positionName FROM hr_employee_profile ep LEFT JOIN sys_user u ON u.id=ep.user_id JOIN hr_onboarding_invitation i ON i.id=ep.invitation_id JOIN sys_org_unit o ON o.id=i.department_id JOIN sys_position p ON p.id=i.position_id"; }
+    private String profileSql() {
+        return """
+                SELECT ep.id, ep.user_id userId, ep.candidate_name candidateName, ep.gender, ep.birth_date birthDate,
+                       ep.id_type idType, ep.id_number_ciphertext idNumberCiphertext, ep.phone, ep.email,
+                       ep.address_ciphertext address, ep.emergency_contact_name emergencyContactName,
+                       ep.emergency_contact_relation emergencyContactRelation, ep.emergency_contact_phone emergencyContactPhone,
+                       ep.status, ep.submitted_at submittedAt, o.org_name departmentName, p.position_name positionName,
+                       EXISTS(SELECT 1 FROM sys_user peer WHERE peer.phone=ep.phone
+                           AND peer.id<>ep.user_id AND peer.deleted_at IS NULL) AS phoneLocked
+                FROM hr_employee_profile ep
+                LEFT JOIN hr_onboarding_invitation i ON i.id=ep.invitation_id
+                LEFT JOIN sys_user_position up ON up.user_id=ep.user_id AND up.company_id=ep.company_id
+                    AND up.status='ENABLED' AND up.deleted_at IS NULL
+                LEFT JOIN sys_position p ON p.id=COALESCE(up.position_id,i.position_id) AND p.company_id=ep.company_id
+                LEFT JOIN sys_org_unit o ON o.id=COALESCE(p.org_unit_id,i.department_id) AND o.company_id=ep.company_id
+                """;
+    }
     private Map<String, Object> withEducations(Map<String, Object> row) { return withEducations(row, false); }
     private Map<String, Object> withEducations(Map<String, Object> row, boolean revealIdNumber) { Map<String, Object> result = new LinkedHashMap<>(row); String idNumber = profileDataCrypto.decrypt((String) result.get("idNumberCiphertext")); result.put("idNumber", revealIdNumber ? idNumber : profileDataCrypto.mask(idNumber)); result.remove("idNumberCiphertext"); result.put("educations", db.queryForList("SELECT start_month startMonth,end_month endMonth,education_level educationLevel,school_name schoolName FROM hr_employee_education WHERE profile_id=? ORDER BY start_month DESC,end_month DESC,id DESC", row.get("id"))); return result; }
     private Map<String, Object> ownProfile(ManagementUser user, long profileId) {

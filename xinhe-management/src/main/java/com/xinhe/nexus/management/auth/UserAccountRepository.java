@@ -24,18 +24,17 @@ public class UserAccountRepository {
                 """
                 SELECT id, username, password_hash, display_name, user_type, status,
                        must_change_password, login_failed_count, locked_until, auth_version
-                FROM sys_user WHERE username = ? AND deleted_at IS NULL
+                FROM sys_user WHERE username = ? AND (username_login_enabled=1 OR username IN ('root','admin')) AND deleted_at IS NULL
                 """, this::mapAccount, username);
         return users.isEmpty() ? null : users.get(0);
     }
 
-    public UserAccount findByPhone(String phone) {
-        List<UserAccount> users = jdbcTemplate.query("""
+    public List<UserAccount> findByPhone(String phone) {
+        return jdbcTemplate.query("""
                 SELECT id, username, password_hash, display_name, user_type, status,
                        must_change_password, login_failed_count, locked_until, auth_version
-                FROM sys_user WHERE phone=? AND deleted_at IS NULL LIMIT 2
+                FROM sys_user WHERE phone=? AND deleted_at IS NULL ORDER BY id
                 """, this::mapAccount, phone);
-        return users.size() == 1 ? users.get(0) : null;
     }
 
     public UserAccount findById(long id) {
@@ -49,7 +48,12 @@ public class UserAccountRepository {
     }
 
     public ManagementUser toManagementUser(UserAccount account) {
+        return toManagementUser(account, null);
+    }
+
+    public ManagementUser toManagementUser(UserAccount account, Long companyId) {
         if ("PLATFORM_ADMIN".equals(account.userType())) {
+            if (companyId != null) return null;
             return new ManagementUser(
                     account.id(), null, null, account.username(), account.displayName(),
                     List.of("PLATFORM_ADMIN"), List.of("*"),
@@ -61,12 +65,12 @@ public class UserAccountRepository {
                 FROM sys_user_company uc
                 JOIN sys_company c ON c.id = uc.company_id AND c.deleted_at IS NULL
                 WHERE uc.user_id = ? AND uc.status = 'ENABLED' AND uc.deleted_at IS NULL
-                  AND c.status = 'ENABLED'
+                  AND c.status = 'ENABLED' AND (? IS NULL OR uc.company_id = ?)
                 ORDER BY uc.is_company_admin DESC, uc.id LIMIT 1
                 """,
                 (rs, rowNum) -> new CompanyMembership(
                         rs.getLong("company_id"), rs.getString("company_name"),
-                        rs.getBoolean("is_company_admin"), rs.getString("company_code")), account.id());
+                        rs.getBoolean("is_company_admin"), rs.getString("company_code")), account.id(), companyId, companyId);
         if (memberships.isEmpty()) {
             return null;
         }
@@ -105,6 +109,54 @@ public class UserAccountRepository {
                 headquartersCode.equalsIgnoreCase(membership.companyCode()));
     }
 
+    public List<SwitchAccount> switchAccounts(ManagementUser current) {
+        if (current.companyId() == null) {
+            return List.of(new SwitchAccount(current.id(), null, "平台管理", "平台管理员"));
+        }
+        return jdbcTemplate.query("""
+                SELECT target.id, membership.company_id, company.company_name,
+                       COALESCE(position.position_name, IF(membership.is_company_admin=1, '公司管理员', NULL)) AS position_name
+                FROM sys_user source
+                JOIN sys_user target ON (target.id=source.id OR target.account_link_id=source.account_link_id)
+                    AND target.user_type='COMPANY_USER' AND target.status='ENABLED' AND target.deleted_at IS NULL
+                JOIN sys_user_company membership ON membership.user_id=target.id
+                    AND membership.status='ENABLED' AND membership.deleted_at IS NULL
+                JOIN sys_company company ON company.id=membership.company_id
+                    AND company.status='ENABLED' AND company.deleted_at IS NULL
+                LEFT JOIN sys_user_position assignment ON assignment.user_id=target.id
+                    AND assignment.company_id=membership.company_id AND assignment.status='ENABLED'
+                    AND assignment.deleted_at IS NULL
+                LEFT JOIN sys_position position ON position.id=assignment.position_id
+                    AND position.company_id=membership.company_id AND position.status='ENABLED'
+                    AND position.deleted_at IS NULL
+                WHERE source.id=? AND source.auth_version=? AND source.status='ENABLED' AND source.deleted_at IS NULL
+                    AND (target.id<>source.id OR membership.company_id=?)
+                ORDER BY (target.id=source.id) DESC, company.company_name, target.id
+                """, (rs, row) -> new SwitchAccount(rs.getLong("id"), rs.getLong("company_id"),
+                rs.getString("company_name"), rs.getString("position_name")),
+                current.id(), current.authVersion(), current.companyId());
+    }
+
+    public boolean canSwitch(ManagementUser source, ManagementUser target) {
+        return Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM sys_user source JOIN sys_user target ON target.id=?
+                    JOIN sys_user_company membership ON membership.user_id=target.id
+                        AND membership.company_id=? AND membership.status='ENABLED' AND membership.deleted_at IS NULL
+                    JOIN sys_company company ON company.id=membership.company_id
+                        AND company.status='ENABLED' AND company.deleted_at IS NULL
+                    WHERE source.id=? AND source.auth_version=? AND target.auth_version=?
+                      AND source.user_type='COMPANY_USER' AND target.user_type='COMPANY_USER'
+                      AND source.status='ENABLED' AND target.status='ENABLED'
+                      AND source.deleted_at IS NULL AND target.deleted_at IS NULL
+                      AND source.account_link_id=target.account_link_id
+                )
+                """, Boolean.class, target.id(), target.companyId(), source.id(), source.authVersion(), target.authVersion()));
+    }
+
+    public record SwitchAccount(long accountId, Long companyId, String companyName, String positionName) {
+    }
+
     public void recordLoginSuccess(long id) {
         jdbcTemplate.update(
                 "UPDATE sys_user SET login_failed_count = 0, locked_until = NULL, last_login_at = NOW() WHERE id = ?",
@@ -115,25 +167,35 @@ public class UserAccountRepository {
         jdbcTemplate.update("UPDATE sys_user SET login_failed_count = login_failed_count + 1 WHERE id = ?", id);
     }
 
-    public void updatePassword(long id, String passwordHash) {
-        jdbcTemplate.update(
+    @Transactional
+    public boolean updatePassword(long id, String currentHash, String passwordHash) {
+        UserPhone.lock(jdbcTemplate);
+        return jdbcTemplate.update(
                 """
                 UPDATE sys_user
                 SET password_hash = ?, must_change_password = 0, password_changed_at = NOW(),
                     auth_version = auth_version + 1, version = version + 1
-                WHERE id = ? AND deleted_at IS NULL
-                """, passwordHash, id);
+                WHERE deleted_at IS NULL AND id IN (
+                    SELECT account_id FROM (
+                        SELECT peer.id AS account_id FROM sys_user source JOIN sys_user peer
+                            ON peer.id=source.id OR (peer.account_link_id=source.account_link_id AND peer.phone=source.phone)
+                        WHERE source.id=? AND source.password_hash=? AND source.deleted_at IS NULL
+                    ) accounts
+                )
+                """, passwordHash, id, currentHash) > 0;
     }
 
     public PersonalProfile findProfile(long id) {
         List<PersonalProfile> profiles = jdbcTemplate.query(
                 """
-                SELECT username, display_name, phone, email
-                FROM sys_user WHERE id = ? AND deleted_at IS NULL
+                SELECT u.display_name, u.phone, u.email,
+                       EXISTS(SELECT 1 FROM sys_user peer WHERE peer.phone=u.phone
+                           AND peer.id<>u.id AND peer.deleted_at IS NULL) AS phone_locked
+                FROM sys_user u WHERE u.id = ? AND u.deleted_at IS NULL
                 """,
                 (rs, rowNum) -> new PersonalProfile(
-                        rs.getString("username"), rs.getString("display_name"),
-                        rs.getString("phone"), rs.getString("email")), id);
+                        null, rs.getString("display_name"),
+                        rs.getString("phone"), rs.getString("email"), rs.getBoolean("phone_locked")), id);
         return profiles.isEmpty() ? null : profiles.get(0);
     }
 
@@ -143,10 +205,11 @@ public class UserAccountRepository {
         jdbcTemplate.update(
                 """
                 UPDATE sys_user
-                SET display_name = ?, phone = ?, email = ?, version = version + 1,
+                SET auth_version=auth_version+IF(phone <=> ?, 0, 1),
+                    display_name = ?, phone = ?, email = ?, version = version + 1,
                     updated_by = ?, updated_at = NOW()
                 WHERE id = ? AND deleted_at IS NULL
-                """, displayName, phone, email, id, id);
+                """, phone, displayName, phone, email, id, id);
         // 账号基础资料与人员档案中的同名字段保持同一事务内同步。
         jdbcTemplate.update(
                 """

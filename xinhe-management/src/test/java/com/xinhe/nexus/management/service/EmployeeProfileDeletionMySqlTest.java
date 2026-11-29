@@ -86,7 +86,7 @@ class EmployeeProfileDeletionMySqlTest {
     }
 
     @Test
-    void phoneLookupRejectsDuplicatesAndPhoneWritesAreUnique() {
+    void phoneLookupReturnsAllMatchesAndNormalWritesAreUnique() {
         var source = new DriverManagerDataSource(System.getenv("XINHE_LEAVE_TEST_JDBC_URL"),
                 System.getenv("XINHE_LEAVE_TEST_DB_USER"), System.getenv("XINHE_LEAVE_TEST_DB_PASSWORD"));
         Flyway.configure().dataSource(source).load().migrate();
@@ -100,8 +100,8 @@ class EmployeeProfileDeletionMySqlTest {
                       (9702,'phone-test-b','test','乙','13999990001'),
                       (9703,'phone-test-c','test','丙','13999990002')
                     """);
-            org.junit.jupiter.api.Assertions.assertNull(repository.findByPhone("13999990001"));
-            assertEquals(9703L, repository.findByPhone("13999990002").id());
+            assertEquals(2, repository.findByPhone("13999990001").size());
+            assertEquals(9703L, repository.findByPhone("13999990002").getFirst().id());
             assertThrows(ManagementException.class, () -> repository.updateProfile(9701, "甲", "13999990002", null));
             repository.updateProfile(9703, "丙", " 13999990002 ", null);
             assertEquals("13999990002", db.queryForObject("SELECT phone FROM sys_user WHERE id=9703", String.class));
@@ -109,8 +109,11 @@ class EmployeeProfileDeletionMySqlTest {
             db.update("UPDATE sys_user SET status='DISABLED' WHERE id=9703");
             assertThrows(ManagementException.class, () -> repository.updateProfile(9701, "甲", "13999990002", null));
             db.update("UPDATE sys_user SET deleted_at=NOW() WHERE id=9703");
+            repository.updateProfile(9701, "甲更新", "13999990001", null);
+            assertThrows(ManagementException.class, () -> repository.updateProfile(9701, "甲", "13999990002", null));
+            db.update("UPDATE sys_user SET deleted_at=NOW() WHERE id=9702");
             repository.updateProfile(9701, "甲", "13999990002", null);
-            assertEquals(9701L, repository.findByPhone("13999990002").id());
+            assertEquals(9701L, repository.findByPhone("13999990002").getFirst().id());
             tx.setRollbackOnly();
         });
     }

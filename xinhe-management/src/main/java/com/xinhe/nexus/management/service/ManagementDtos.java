@@ -7,8 +7,11 @@ public final class ManagementDtos {
     }
 
     public record CompanyCreate(
-            String companyName, Long upstreamCompanyId, String contactName, String contactPhone
+            String companyName, Long upstreamCompanyId, String contactName, String contactPhone, String administratorPhone
     ) {
+        public CompanyCreate(String companyName, Long upstreamCompanyId, String contactName, String contactPhone) {
+            this(companyName, upstreamCompanyId, contactName, contactPhone, null);
+        }
     }
 
     public record CompanyUpdate(
@@ -32,6 +35,13 @@ public final class ManagementDtos {
             Long companyId, String username, String displayName,
             String phone, String email, boolean companyAdmin, Long positionId
     ) {
+    }
+
+    public record CrossCompanyCreate(String phone, long sourceUserId, long sourceCompanyId,
+                                     Long sourceProfileId, long companyId, Long positionId, boolean companyAdmin) {
+    }
+
+    public record CrossCompanyPhoneChange(String phone, long sourceUserId, String newPhone) {
     }
 
     public record UserUpdate(

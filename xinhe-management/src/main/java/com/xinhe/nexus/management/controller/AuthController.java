@@ -9,6 +9,9 @@ import com.xinhe.nexus.management.auth.PersonalProfile;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.time.Instant;
+import java.util.List;
+import com.xinhe.nexus.management.auth.UserAccountRepository.SwitchAccount;
+import java.util.Map;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -29,12 +32,26 @@ public class AuthController {
     }
 
     @PostMapping("/login")
-    public ResponseEntity<ApiResponse<ManagementUser>> login(
+    public ResponseEntity<ApiResponse<?>> login(
             @RequestBody LoginRequest loginRequest,
             HttpServletRequest request,
             HttpServletResponse response
     ) {
         ManagementAuthService.LoginResult result = authService.authenticate(loginRequest, request, response);
+        if (result.ticket() != null) {
+            return ResponseEntity.ok(ApiResponse.success(Map.of(
+                    "ticket", result.ticket(), "companies", result.companies())));
+        }
+        return loginResponse(result);
+    }
+
+    @PostMapping("/login/company")
+    public ResponseEntity<ApiResponse<?>> selectCompany(@RequestBody CompanySelection selection,
+                                                        HttpServletRequest request, HttpServletResponse response) {
+        return loginResponse(authService.selectCompany(selection.ticket(), selection.accountId(), request, response));
+    }
+
+    private ResponseEntity<ApiResponse<?>> loginResponse(ManagementAuthService.LoginResult result) {
         if (result.user() == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new ApiResponse<>(401, result.message(), null, null, Instant.now()));
@@ -47,6 +64,23 @@ public class AuthController {
             @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser currentUser
     ) {
         return ApiResponse.success(currentUser);
+    }
+
+    @GetMapping("/switch-accounts")
+    public ApiResponse<List<SwitchAccount>> switchAccounts(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser currentUser) {
+        return ApiResponse.success(authService.switchAccounts(currentUser));
+    }
+
+    @PostMapping("/switch-account")
+    public ApiResponse<ManagementUser> switchAccount(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser currentUser,
+            @RequestBody AccountSelection selection, HttpServletRequest request, HttpServletResponse response) {
+        return ApiResponse.success(authService.switchAccount(currentUser, selection.accountId(),
+                selection.companyId(), request, response));
+    }
+
+    public record AccountSelection(long accountId, long companyId) {
     }
 
     @PostMapping("/logout")
@@ -69,7 +103,7 @@ public class AuthController {
     ) {
         try {
             ManagementUser updated = authService.updateProfile(
-                    currentUser.id(), body.displayName(), body.phone(), body.email());
+                    currentUser.id(), currentUser.companyId(), body.displayName(), body.phone(), body.email());
             return ResponseEntity.ok(ApiResponse.success(updated));
         } catch (IllegalArgumentException exception) {
             return ResponseEntity.badRequest()
@@ -91,6 +125,9 @@ public class AuthController {
         } catch (IllegalArgumentException exception) {
             return ResponseEntity.badRequest().body(ApiResponse.failure(400, exception.getMessage()));
         }
+    }
+
+    public record CompanySelection(String ticket, long accountId) {
     }
 
     public record ProfileUpdateRequest(String displayName, String phone, String email) {

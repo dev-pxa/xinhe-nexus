@@ -52,21 +52,21 @@ class ManagementAuthServiceTest {
 
     @Test
     void phoneLoginUsesTheSamePasswordAndIdentity() {
-        when(accountRepository.findByPhone("13800138000")).thenReturn(rootAccount);
+        when(accountRepository.findByPhone("13800138000")).thenReturn(List.of(rootAccount));
         when(passwordEncoder.matches("root", "bcrypt-hash")).thenReturn(true);
         when(accountRepository.toManagementUser(rootAccount)).thenReturn(rootUser);
-        var result = authService.authenticate(new LoginRequest(" 13800138000 ", "root", false),
+        var result = authService.authenticate(new LoginRequest(null, "root", false, null, " 13800138000 "),
                 new MockHttpServletRequest(), new MockHttpServletResponse());
         assertEquals(rootUser, result.user());
-        verify(valueOperations).set(startsWith(AuthConstants.SESSION_KEY_PREFIX), eq("1:3"), eq(Duration.ofHours(12)));
+        verify(valueOperations).set(startsWith(AuthConstants.SESSION_KEY_PREFIX), eq("1:3:0"), eq(Duration.ofHours(12)));
     }
 
     @Test
-    void missingOrAmbiguousPhoneCannotLogin() {
-        var result = authService.authenticate(new LoginRequest("13800138000", "root", false),
+    void missingPhoneCannotLogin() {
+        var result = authService.authenticate(new LoginRequest(null, "root", false, null, "13800138000"),
                 new MockHttpServletRequest(), new MockHttpServletResponse());
         assertNull(result.user());
-        assertEquals("账号或密码错误", result.message());
+        assertEquals("当前用户不存在", result.message());
         verifyNoInteractions(passwordEncoder, valueOperations);
     }
 
@@ -78,7 +78,7 @@ class ManagementAuthServiceTest {
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         ManagementUser user = authService.login(
-                new LoginRequest("root", "root", false), new MockHttpServletRequest(), response);
+                new LoginRequest(null, "root", false, null, "root"), new MockHttpServletRequest(), response);
 
         assertNotNull(user);
         assertEquals("root", user.username());
@@ -89,7 +89,7 @@ class ManagementAuthServiceTest {
         assertTrue(setCookie.contains("HttpOnly"));
         assertTrue(setCookie.contains("SameSite=Lax"));
         verify(valueOperations).set(
-                startsWith(AuthConstants.SESSION_KEY_PREFIX), eq("1:3"), eq(Duration.ofHours(12)));
+                startsWith(AuthConstants.SESSION_KEY_PREFIX), eq("1:3:0"), eq(Duration.ofHours(12)));
         verify(accountRepository).recordLoginSuccess(1L);
     }
 
@@ -98,11 +98,12 @@ class ManagementAuthServiceTest {
         when(accountRepository.findByUsername("root")).thenReturn(rootAccount);
         when(passwordEncoder.matches("wrong", "bcrypt-hash")).thenReturn(false);
 
-        ManagementUser user = authService.login(
-                new LoginRequest("root", "wrong", false),
+        var result = authService.authenticate(
+                new LoginRequest(null, "wrong", false, null, "root"),
                 new MockHttpServletRequest(), new MockHttpServletResponse());
 
-        assertNull(user);
+        assertNull(result.user());
+        assertEquals("密码错误", result.message());
         verify(accountRepository).recordLoginFailure(1L);
         verifyNoInteractions(valueOperations);
     }
@@ -111,7 +112,7 @@ class ManagementAuthServiceTest {
     void currentUserRejectsSessionAfterAuthVersionChanges() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setCookies(new Cookie(AuthConstants.COOKIE_NAME, "session-token"));
-        when(valueOperations.get(anyString())).thenReturn("1:2");
+        when(valueOperations.get(anyString())).thenReturn("1:2:0");
         when(accountRepository.findById(1L)).thenReturn(rootAccount);
 
         assertNull(authService.currentUser(request));
@@ -122,9 +123,9 @@ class ManagementAuthServiceTest {
     void currentUserLoadsDatabaseBackedIdentity() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setCookies(new Cookie(AuthConstants.COOKIE_NAME, "session-token"));
-        when(valueOperations.get(anyString())).thenReturn("1:3");
+        when(valueOperations.get(anyString())).thenReturn("1:3:0");
         when(accountRepository.findById(1L)).thenReturn(rootAccount);
-        when(accountRepository.toManagementUser(rootAccount)).thenReturn(rootUser);
+        when(accountRepository.toManagementUser(rootAccount, null)).thenReturn(rootUser);
 
         ManagementUser user = authService.currentUser(request);
 

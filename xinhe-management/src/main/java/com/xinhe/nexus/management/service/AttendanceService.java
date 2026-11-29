@@ -129,7 +129,7 @@ public class AttendanceService {
             args.add(filter.orgUnitId());
         }
         if (filter != null && filter.keyword() != null && !filter.keyword().isBlank()) {
-            sql.append(" AND (u.username LIKE ? OR u.display_name LIKE ?)");
+            sql.append(" AND (u.phone LIKE ? OR u.display_name LIKE ?)");
             String keyword = "%" + filter.keyword().trim() + "%";
             args.add(keyword);
             args.add(keyword);
@@ -244,7 +244,7 @@ public class AttendanceService {
         java.util.ArrayList<Object> args = new java.util.ArrayList<>(List.of(from, to));
         if(companyId!=null){sql.append(" AND s.company_id=?");args.add(companyId);} if(userId!=null){sql.append(" AND s.user_id=?");args.add(userId);}
         if(filter!=null&&filter.orgUnitId()!=null){sql.append(" AND o.id=?");args.add(filter.orgUnitId());}
-        if(filter!=null&&filter.keyword()!=null&&!filter.keyword().isBlank()){sql.append(" AND (u.username LIKE ? OR u.display_name LIKE ?)");String key="%"+filter.keyword().trim()+"%";args.add(key);args.add(key);}
+        if(filter!=null&&filter.keyword()!=null&&!filter.keyword().isBlank()){sql.append(" AND (u.phone LIKE ? OR u.display_name LIKE ?)");String key="%"+filter.keyword().trim()+"%";args.add(key);args.add(key);}
         Long count=jdbcTemplate.queryForObject(sql.toString(),Long.class,args.toArray()); return count==null?0:count;
     }
 

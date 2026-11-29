@@ -29,6 +29,7 @@ public class ManagementAuthFilter extends OncePerRequestFilter {
         String path = request.getRequestURI();
         return !path.startsWith("/api/")
                 || path.equals("/api/auth/login")
+                || path.equals("/api/auth/login/company")
                 || path.equals("/api/auth/logout")
                 || path.equals("/api/system/bootstrap")
                 || path.startsWith("/api/public/onboarding/forms/")
@@ -44,6 +45,15 @@ public class ManagementAuthFilter extends OncePerRequestFilter {
             response.setCharacterEncoding("UTF-8");
             response.setContentType(MediaType.APPLICATION_JSON_VALUE + ";charset=UTF-8");
             objectMapper.writeValue(response.getWriter(), ApiResponse.failure(401, "未登录或登录已过期"));
+            return;
+        }
+        String accountContext = request.getHeader("X-Xinhe-Account");
+        String activeContext = ManagementAuthService.accountContext(currentUser);
+        if (accountContext != null && !accountContext.equals(activeContext)) {
+            response.setStatus(HttpServletResponse.SC_CONFLICT);
+            response.setCharacterEncoding("UTF-8");
+            response.setContentType(MediaType.APPLICATION_JSON_VALUE + ";charset=UTF-8");
+            objectMapper.writeValue(response.getWriter(), ApiResponse.failure(409, "登录账号已切换，请刷新页面后继续"));
             return;
         }
         request.setAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE, currentUser);

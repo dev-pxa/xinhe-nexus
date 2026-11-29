@@ -4,6 +4,7 @@ public record PersonalProfile(
         String username,
         String displayName,
         String phone,
-        String email
+        String email,
+        boolean phoneLocked
 ) {
 }
