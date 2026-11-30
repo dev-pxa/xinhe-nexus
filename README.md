@@ -97,3 +97,15 @@ deploy/scripts/deploy-ssh.sh
 `http://nexus.glowlink.ren` 反向代理：管理端使用 `/api/...`，App 使用
 `/api/app/...`（例如 `http://nexus.glowlink.ren/api/app/system/ping`）。这样 Cookie
 会保持在同一站点，且无需开放后端的 `18081`、`18083` 给浏览器。
+
+## 飞书工作台免登
+
+[GitHub 发布前配置、旧绑定升级及验收步骤](docs/飞书免登部署.md)
+
+在企业自建应用的「网页应用」中，将桌面端和移动端主页都设为 `https://nexus.glowlink.ren/`。在「安全设置 → 重定向 URL」中登记 `https://nexus.glowlink.ren/api/auth/feishu/callback`，发布应用并设置可用范围。
+
+在部署管理服务使用的 `.env` 中填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_TENANT_KEY`。生产 HTTPS 环境设置 `XINHE_SECURE_COOKIE=true`。如果修改域名，请同步修改 `FEISHU_REDIRECT_URI` 和飞书后台登记的地址。使用 `deploy/scripts/deploy-ssh.sh` 时，发布机会将本地发布用的 `.env` 同步到服务器。环境变量示例见 `.env.example`。
+
+部署管理后端和管理前端后，后端启动时会执行尚未应用的 Flyway 迁移，V44 将绑定升级为企业级飞书 user_id。首次进入的员工用原账号验证并确认绑定。以后从工作台或业务链接进入时，单公司员工直接打开目标页，多公司员工选择公司后继续。平台管理员在「系统管理 → 飞书账号绑定」中查询、解绑。绑定及解绑写入现有操作日志。解绑对后续飞书登录生效，已签发的业务会话沿用现有过期和停用机制。
+
+管理前端的 `tests/e2e/feishu.spec.ts` 可使用 Playwright 独立执行，模拟桌面和 390px 移动飞书环境。后端 `FeishuLoginIntegrationTest` 使用测试专用 MySQL、Redis 和模拟飞书 HTTP 响应，复用项目已有的 `XINHE_LEAVE_TEST_JDBC_URL`、`XINHE_LEAVE_TEST_DB_USER`、`XINHE_LEAVE_TEST_DB_PASSWORD`、`XINHE_PHONE_TEST_REDIS_HOST`。设置这些变量后从后端仓库执行 `mvn verify`，测试库需要允许 Flyway 迁移。

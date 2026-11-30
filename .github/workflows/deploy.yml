@@ -57,6 +57,12 @@ jobs:
           done
 
       - name: Generate production environment file
+        env:
+          FEISHU_APP_ID: ${{ vars.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_TENANT_KEY: ${{ vars.FEISHU_TENANT_KEY }}
+          FEISHU_REDIRECT_URI: ${{ vars.FEISHU_REDIRECT_URI || 'https://nexus.glowlink.ren/api/auth/feishu/callback' }}
+          XINHE_SECURE_COOKIE: ${{ vars.XINHE_SECURE_COOKIE || 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -76,6 +82,18 @@ jobs:
           SPRING_PROFILES_ACTIVE=prod
           TZ=Asia/Shanghai
           EOF
+          python3 - <<'PYENV'
+          import os
+          keys = ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_TENANT_KEY",
+                  "FEISHU_REDIRECT_URI", "XINHE_SECURE_COOKIE")
+          with open(".env", "a", encoding="utf-8") as env_file:
+              for key in keys:
+                  value = os.environ[key]
+                  if "\n" in value or "\r" in value:
+                      raise SystemExit(f"{key} must be a single line")
+                  escaped = value.replace("'", "\\'")
+                  env_file.write(f"{key}='{escaped}'\n")
+          PYENV
 
       - name: Deploy
         shell: bash
