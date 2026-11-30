@@ -17,7 +17,7 @@ import tools.jackson.databind.ObjectMapper;
 @Order(Ordered.HIGHEST_PRECEDENCE + 5)
 public class ManagementAuthFilter extends OncePerRequestFilter {
     private static final java.util.Set<String> FEISHU_LOGIN_PATHS = java.util.Set.of(
-            "/api/auth/feishu/start", "/api/auth/feishu/callback", "/api/auth/feishu/session",
+            "/api/auth/feishu/native/start", "/api/auth/feishu/native/complete", "/api/auth/feishu/start", "/api/auth/feishu/callback", "/api/auth/feishu/session",
             "/api/auth/feishu/verify", "/api/auth/feishu/bind");
     private final ManagementAuthService authService;
     private final ObjectMapper objectMapper;

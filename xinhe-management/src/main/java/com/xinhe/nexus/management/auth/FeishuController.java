@@ -42,6 +42,34 @@ class FeishuController {
         this.json = json;
     }
 
+    @PostMapping(value = "/api/auth/feishu/native/start", consumes = "application/json")
+    ApiResponse<?> nativeStart(HttpServletRequest req, HttpServletResponse res) {
+        oauth.requireConfigured();
+        String flow = UUID.randomUUID().toString();
+        String browser = UUID.randomUUID().toString();
+        auth.logout(req, res);
+        redis.opsForValue().set(key(flow, browser, "native-state"), "1", TTL);
+        cookie(res, flow, browser, TTL);
+        res.setHeader("Cache-Control", "no-store");
+        return ApiResponse.success(Map.of("flow", flow, "appId", oauth.appId));
+    }
+
+    record NativeCode(String flow, String code) {}
+
+    @PostMapping(value = "/api/auth/feishu/native/complete", consumes = "application/json")
+    ApiResponse<?> nativeComplete(@RequestBody NativeCode input, HttpServletRequest req, HttpServletResponse res) {
+        String browser = browser(input.flow(), req);
+        if (input.code() == null || input.code().isBlank())
+            throw new ManagementException(HttpStatus.BAD_REQUEST, "飞书未完成身份授权，请重新验证");
+        if (redis.opsForValue().getAndDelete(key(input.flow(), browser, "native-state")) == null)
+            throw staleAuthorization();
+        var identity = oauth.identify(input.code(), false);
+        redis.opsForValue().set(key(input.flow(), browser, "identity"), json.writeValueAsString(identity), TTL);
+        cookie(res, input.flow(), browser, TTL);
+        res.setHeader("Cache-Control", "no-store");
+        return ApiResponse.success(true);
+    }
+
     @GetMapping("/api/auth/feishu/start")
     void start(HttpServletRequest req, HttpServletResponse res) throws IOException {
         String flow = UUID.randomUUID().toString();
@@ -67,7 +95,7 @@ class FeishuController {
         try {
             String browser = browser(state, req);
             if (redis.opsForValue().getAndDelete(key(state, browser, "state")) == null)
-                throw expired();
+                throw staleAuthorization();
             if (code.isBlank()) throw new ManagementException(HttpStatus.UNAUTHORIZED, "飞书授权未完成");
             var identity = oauth.identify(code);
             redis.opsForValue()
@@ -198,14 +226,23 @@ class FeishuController {
     }
 
     private static String browser(String flow, HttpServletRequest request) {
-        if (flow == null || !flow.matches("[a-f0-9-]{36}") || request.getCookies() == null)
+        if (flow == null || !flow.matches("[a-f0-9-]{36}"))
             throw expired();
+        if (request.getCookies() == null) throw missingCookie();
         return Arrays.stream(request.getCookies())
                 .filter(c -> c.getName().equals("xinhe_fs_" + flow))
                 .map(jakarta.servlet.http.Cookie::getValue)
                 .filter(v -> v.matches("[a-f0-9-]{36}"))
                 .findFirst()
-                .orElseThrow(FeishuController::expired);
+                .orElseThrow(FeishuController::missingCookie);
+    }
+
+    private static ManagementException missingCookie() {
+        return new ManagementException(HttpStatus.UNAUTHORIZED, "当前窗口未保留本次登录凭证，请在飞书工作台重新打开应用");
+    }
+
+    private static ManagementException staleAuthorization() {
+        return new ManagementException(HttpStatus.UNAUTHORIZED, "本次授权已使用或已超时，请重新验证");
     }
 
     private static ManagementException expired() {

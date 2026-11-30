@@ -52,9 +52,13 @@ class FeishuOAuth {
                 .build();
     }
 
-    String authorize(String state) {
+    void requireConfigured() {
         if (appId.isBlank() || secret.isBlank() || tenant.isBlank())
             throw new ManagementException(HttpStatus.SERVICE_UNAVAILABLE, "飞书免登尚未配置，请联系平台管理员");
+    }
+
+    String authorize(String state) {
+        requireConfigured();
         return UriComponentsBuilder.fromUriString(
                         "https://accounts.feishu.cn/open-apis/authen/v1/authorize")
                 .queryParam("client_id", appId)
@@ -69,24 +73,17 @@ class FeishuOAuth {
     record Identity(String userId, String openId, String name) {}
 
     Identity identify(String code) {
+        return identify(code, true);
+    }
+
+    Identity identify(String code, boolean redirectFlow) {
         JsonNode token;
         JsonNode info;
         try {
-            token =
-                    http.post()
-                            .uri("/open-apis/authen/v2/oauth/token")
-                            .body(
-                                    Map.of(
-                                            "grant_type",
-                                            "authorization_code",
-                                            "client_id",
-                                            appId,
-                                            "client_secret",
-                                            secret,
-                                            "code",
-                                            code,
-                                            "redirect_uri",
-                                            callback))
+            var body = new java.util.HashMap<>(Map.of("grant_type", "authorization_code",
+                    "client_id", appId, "client_secret", secret, "code", code));
+            if (redirectFlow) body.put("redirect_uri", callback);
+            token = http.post().uri("/open-apis/authen/v2/oauth/token").body(body)
                             .retrieve()
                             .body(JsonNode.class);
             if (token == null || token.path("access_token").asString("").isBlank())

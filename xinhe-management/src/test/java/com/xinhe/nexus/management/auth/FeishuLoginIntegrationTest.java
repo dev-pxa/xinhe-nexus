@@ -79,6 +79,28 @@ class FeishuLoginIntegrationTest {
                     "INSERT INTO sys_user_company(user_id,company_id)"
                             + " VALUES(86701,86701),(86702,86702)");
 
+            var nativeRequest = new MockHttpServletRequest();
+            var nativeResponse = new MockHttpServletResponse();
+            var launch = (Map<?, ?>) controller.nativeStart(nativeRequest, nativeResponse).data();
+            assertEquals("cli_test",launch.get("appId"));
+            String nativeFlow = (String) launch.get("flow");
+            var nativeCode = new FeishuController.NativeCode(nativeFlow,"native-code");
+            assertTrue(assertThrows(ManagementException.class, () -> controller.nativeComplete(nativeCode,nativeRequest,nativeResponse)).getMessage().contains("当前窗口"));
+            nativeRequest.setCookies(nativeResponse.getCookie("xinhe_fs_"+nativeFlow));
+            mock.expect(requestTo("https://open.feishu.cn/open-apis/authen/v2/oauth/token"))
+                    .andExpect(jsonPath("$.code").value("native-code"))
+                    .andExpect(jsonPath("$.redirect_uri").doesNotExist())
+                    .andRespond(withSuccess("{\"access_token\":\"native-token\"}",MediaType.APPLICATION_JSON));
+            mock.expect(requestTo("https://open.feishu.cn/open-apis/authen/v1/user_info"))
+                    .andExpect(header("Authorization","Bearer native-token"))
+                    .andRespond(withSuccess("{\"code\":0,\"data\":{\"tenant_key\":\"tenant\",\"user_id\":\"new-employee\"}}",MediaType.APPLICATION_JSON));
+            controller.nativeComplete(nativeCode,nativeRequest,nativeResponse);
+            var initial = new FeishuController.Input(nativeFlow,null,null,null,null);
+            assertEquals("bind", ((Map<?,?>) controller.session(initial,nativeRequest,nativeResponse).data()).get("step"));
+            assertTrue(assertThrows(ManagementException.class, () -> controller.nativeComplete(nativeCode,nativeRequest,nativeResponse)).getMessage().contains("已使用"));
+            mock.verify();
+            mock.reset();
+
             var req = new MockHttpServletRequest();
             var res = new MockHttpServletResponse();
             controller.start(req, res);
