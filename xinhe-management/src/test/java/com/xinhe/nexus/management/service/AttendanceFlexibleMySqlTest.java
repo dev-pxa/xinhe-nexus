@@ -22,7 +22,7 @@ class AttendanceFlexibleMySqlTest {
         Flyway.configure().dataSource(source).load().migrate();
         var db = new JdbcTemplate(source);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
-        var attendance = new AttendanceService(db);
+        var attendance = new AttendanceService(db, event -> {});
         var today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
         var day = today.minusDays(1);
         var employee = new ManagementUser(9922,9920L,"弹性测试","flex-user","员工",List.of("COMPANY_USER"),List.of(),false,1L);
@@ -68,7 +68,7 @@ class AttendanceFlexibleMySqlTest {
             assertEquals(0,((Number)summary.get("early")).intValue());
             assertEquals(4,attendance.listMyPunches(employee,day).size());
 
-            var leave = new AttendanceLeaveService(db,attendance);
+            var leave = new AttendanceLeaveService(db,attendance, event -> {});
             long requestId = leave.create(employee,new AttendanceLeaveService.Input("SICK",day,day,"病假"),null);
             leave.review(admin,requestId,new AttendanceLeaveService.Decision(true,"同意"));
             summary = attendance.listMine(employee,day,day).get(0);

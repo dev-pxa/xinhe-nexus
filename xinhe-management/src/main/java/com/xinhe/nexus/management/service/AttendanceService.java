@@ -1,5 +1,7 @@
 package com.xinhe.nexus.management.service;
 
+import org.springframework.context.ApplicationEventPublisher;
+import com.xinhe.nexus.management.service.ApprovalCenterService.Kind;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -19,7 +21,10 @@ public class AttendanceService {
 
     private final JdbcTemplate jdbcTemplate;
 
-    public AttendanceService(JdbcTemplate jdbcTemplate) {
+    private final ApplicationEventPublisher events;
+
+    public AttendanceService(JdbcTemplate jdbcTemplate, ApplicationEventPublisher events) {
+        this.events = events;
         this.jdbcTemplate = jdbcTemplate;
     }
 
@@ -263,7 +268,14 @@ public class AttendanceService {
         Integer duplicate=jdbcTemplate.queryForObject("SELECT COUNT(*) FROM oa_attendance_correction_request WHERE company_id=? AND user_id=? AND attendance_date=? AND status='PENDING'",Integer.class,user.companyId(),user.id(),time.toLocalDate());
         if(duplicate!=null&&duplicate>0)throw bad("该日期已有待审批的补打卡申请");
         try {
-            jdbcTemplate.update("INSERT INTO oa_attendance_correction_request(company_id,user_id,approver_user_id,attendance_date,punch_type,requested_punch_time,latitude,longitude,location_accuracy,location_source,location_address,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",user.companyId(),user.id(),approver,time.toLocalDate(),punchType(input.punchType()),time,input.latitude(),input.longitude(),input.accuracy(),input.locationSource(),trim(input.locationAddress()),input.reason().trim());
+            var key = new org.springframework.jdbc.support.GeneratedKeyHolder();
+            jdbcTemplate.update(connection -> {
+                var statement = connection.prepareStatement("INSERT INTO oa_attendance_correction_request(company_id,user_id,approver_user_id,attendance_date,punch_type,requested_punch_time,latitude,longitude,location_accuracy,location_source,location_address,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", java.sql.Statement.RETURN_GENERATED_KEYS);
+                Object[] fields = {user.companyId(),user.id(),approver,time.toLocalDate(),punchType(input.punchType()),time,input.latitude(),input.longitude(),input.accuracy(),input.locationSource(),trim(input.locationAddress()),input.reason().trim()};
+                for (int i = 0; i < fields.length; i++) statement.setObject(i + 1, fields[i]);
+                return statement;
+            }, key);
+            events.publishEvent(new ApprovalReminder(user.companyId(), Kind.CORRECTION, key.getKey().longValue(), "PENDING", ApprovalReminder.Trigger.AUTOMATIC));
         } catch (org.springframework.dao.DuplicateKeyException exception) {
             throw bad("该日期已有待审批的补打卡申请");
         }
@@ -273,7 +285,10 @@ public class AttendanceService {
     public List<Map<String,Object>> listMyCorrections(ManagementUser user){ensureCompanyUser(user);return jdbcTemplate.queryForList("SELECT id,attendance_date attendanceDate,punch_type punchType,requested_punch_time requestedPunchTime,latitude,longitude,location_address locationAddress,status,reason,review_comment reviewComment FROM oa_attendance_correction_request WHERE company_id=? AND user_id=? ORDER BY id DESC",user.companyId(),user.id());}
     public List<Map<String,Object>> listPendingCorrections(ManagementUser user){requirePermission(user,"oa:attendance:correction:review");ensureCompanyUser(user);return jdbcTemplate.queryForList("SELECT r.id,r.user_id userId,u.display_name userName,r.attendance_date attendanceDate,r.punch_type punchType,r.requested_punch_time requestedPunchTime,r.latitude,r.longitude,r.location_address locationAddress,r.reason,r.status FROM oa_attendance_correction_request r JOIN sys_user u ON u.id=r.user_id WHERE r.company_id=? AND r.approver_user_id=? AND r.status='PENDING' ORDER BY r.created_at",user.companyId(),user.id());}
 
-    @Transactional public Map<String,Object> decideCorrection(ManagementUser user,long id,boolean approve,String comment){requirePermission(user,"oa:attendance:correction:review");ensureCompanyUser(user);Map<String,Object> r=jdbcTemplate.queryForMap("SELECT * FROM oa_attendance_correction_request WHERE company_id=? AND id=? AND approver_user_id=? FOR UPDATE",user.companyId(),id,user.id());if(((Number)r.get("user_id")).longValue()==user.id())throw bad("申请人不能审批自己的补卡申请");if(!"PENDING".equals(r.get("status")))throw bad("申请不在待审批状态");if(!approve&& (comment==null||comment.isBlank()))throw bad("请填写驳回理由");String status=approve?"APPROVED":"REJECTED";jdbcTemplate.update("UPDATE oa_attendance_correction_request SET status=?,review_comment=?,reviewed_by=?,reviewed_at=NOW(),version=version+1 WHERE company_id=? AND id=? AND status='PENDING'",status,trim(comment),user.id(),user.companyId(),id);if(approve){long target=((Number)r.get("user_id")).longValue();LocalDate date=(r.get("attendance_date") instanceof java.sql.Date d)?d.toLocalDate():LocalDate.parse(r.get("attendance_date").toString());LocalDateTime time=toLocalDateTime(r.get("requested_punch_time"));PunchInput input=new PunchInput((BigDecimal)r.get("latitude"),(BigDecimal)r.get("longitude"),(BigDecimal)r.get("location_accuracy"), (String)r.get("location_source"),null,(String)r.get("reason"));appendPunch(user.companyId(),target,user.id(),date,time,(String)r.get("punch_type"),"CORRECTION",null,null,input,id);}return Map.of("id",id,"status",status);}
+    @Transactional public Map<String,Object> decideCorrection(ManagementUser user,long id,boolean approve,String comment){requirePermission(user,"oa:attendance:correction:review");ensureCompanyUser(user);Map<String,Object> r=jdbcTemplate.queryForMap("SELECT * FROM oa_attendance_correction_request WHERE company_id=? AND id=? AND approver_user_id=? FOR UPDATE",user.companyId(),id,user.id());if(((Number)r.get("user_id")).longValue()==user.id())throw bad("申请人不能审批自己的补卡申请");if(!"PENDING".equals(r.get("status")))throw bad("申请不在待审批状态");if(!approve&& (comment==null||comment.isBlank()))throw bad("请填写驳回理由");String status=approve?"APPROVED":"REJECTED";jdbcTemplate.update("UPDATE oa_attendance_correction_request SET status=?,review_comment=?,reviewed_by=?,reviewed_at=NOW(),version=version+1 WHERE company_id=? AND id=? AND status='PENDING'",status,trim(comment),user.id(),user.companyId(),id);if(approve){long target=((Number)r.get("user_id")).longValue();LocalDate date=(r.get("attendance_date") instanceof java.sql.Date d)?d.toLocalDate():LocalDate.parse(r.get("attendance_date").toString());LocalDateTime time=toLocalDateTime(r.get("requested_punch_time"));PunchInput input=new PunchInput((BigDecimal)r.get("latitude"),(BigDecimal)r.get("longitude"),(BigDecimal)r.get("location_accuracy"), (String)r.get("location_source"),null,(String)r.get("reason"));appendPunch(user.companyId(),target,user.id(),date,time,(String)r.get("punch_type"),"CORRECTION",null,null,input,id);}
+        events.publishEvent(new ApprovalReminder(user.companyId(), Kind.CORRECTION, id, status, ApprovalReminder.Trigger.RESULT, 0));
+        return Map.of("id",id,"status",status);
+    }
 
     private LocalDateTime toLocalDateTime(Object value){if(value instanceof java.sql.Timestamp timestamp)return timestamp.toLocalDateTime();if(value instanceof LocalDateTime dateTime)return dateTime;if(value instanceof java.util.Date date)return date.toInstant().atZone(SYSTEM_ZONE).toLocalDateTime();return LocalDateTime.parse(String.valueOf(value).replace(' ','T'));}
 

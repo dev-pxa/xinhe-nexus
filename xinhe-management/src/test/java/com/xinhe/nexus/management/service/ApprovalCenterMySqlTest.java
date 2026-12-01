@@ -29,11 +29,11 @@ class ApprovalCenterMySqlTest {
         db = new JdbcTemplate(ds);
         tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         var users = new UserAccountRepository(db, "XINHE");
-        var punches = new AttendanceService(db);
+        var punches = new AttendanceService(db, event -> {});
         center = new ApprovalCenterService(new NamedParameterJdbcTemplate(db), users,
-            new AttendanceLeaveService(db, punches), punches,
-            new PersonalProfileService(db, new tools.jackson.databind.ObjectMapper(), new ProfileDataCrypto("test")),
-            new ExpenseService(db, "/tmp"), new CrmSalesService(db));
+            new AttendanceLeaveService(db, punches, event -> {}), punches,
+            new PersonalProfileService(db, new tools.jackson.databind.ObjectMapper(), new ProfileDataCrypto("test"), event -> {}),
+            new ExpenseService(db, "/tmp", event -> {}), new CrmSalesService(db, event -> {}));
         login = new ManagementUser(91001, 91101L, "甲", "a", "经理", List.of("COMPANY_USER"), List.of(), false, 1);
     }
 
@@ -83,6 +83,91 @@ class ApprovalCenterMySqlTest {
             status.setRollbackOnly();
             fixture();
             run.run();
+        });
+    }
+
+    @Test
+    void companySwitchAndNudgesUseTheCurrentNodeAndRecipientAccount() {
+        scenario(() -> {
+            var users = new UserAccountRepository(db, "XINHE");
+            var emitted = new ArrayList<Object>();
+            var sender = org.mockito.Mockito.mock(FeishuApprovalSender.class);
+            var refs = new ApprovalReferences(db, users, center, new AttendanceLeaveService(db, new AttendanceService(db, emitted::add), emitted::add));
+            var notifications = new ApprovalReminderService(db, users, center, emitted::add, sender, refs);
+            var applicant = users.toManagementUser(users.findById(91004), 91102L);
+            var manager = users.toManagementUser(users.findById(91002), 91102L);
+            assertFalse(notifications.enabled(91102L));
+            assertThrows(ManagementException.class, () -> notifications.configure(applicant, true));
+            assertThrows(ManagementException.class, () -> notifications.nudge(applicant, Kind.LEAVE, 91005, "PENDING_FINAL"));
+            notifications.configure(manager, true);
+            assertFalse(notifications.enabled(91101L));
+            assertThrows(ManagementException.class, () -> notifications.nudge(manager, Kind.LEAVE, 91005, "PENDING_FINAL"));
+            assertThrows(ManagementException.class, () -> notifications.nudge(applicant, Kind.LEAVE, 91005, "PENDING_MANAGER"));
+            notifications.nudge(applicant, Kind.LEAVE, 91005, "PENDING_FINAL");
+            assertEquals(1, emitted.size());
+            var event = (ApprovalReminder) emitted.getFirst();
+            notifications.deliver(event);
+            String ref=refs.issue(event);
+            var node=refs.current(event.company(),event.kind(),event.id(),false);
+            org.mockito.Mockito.verify(sender).send(event,node,ref,List.of(91002L));
+            assertEquals(ref,refs.issue(new ApprovalReminder(event.company(),event.kind(),event.id(),event.node(),ApprovalReminder.Trigger.AUTOMATIC)));
+            assertEquals("LEAVE", ((Map<?,?>) refs.detail(manager,ref).get("task")).get("type"));
+            assertThrows(ManagementException.class,()->refs.detail(applicant,ref));
+            org.mockito.Mockito.doThrow(new IllegalStateException("mock delivery failure")).when(sender).send(event,node,ref,List.of(91002L));
+            assertDoesNotThrow(() -> notifications.deliver(event));
+            db.update("UPDATE oa_attendance_leave_request SET status='REJECTED',final_comment='日期冲突' WHERE id=91005");
+            assertThrows(ManagementException.class,()->refs.detail(manager,ref));
+            var result=new ApprovalReminder(91102,Kind.LEAVE,91005,"REJECTED",ApprovalReminder.Trigger.RESULT);
+            String resultRef=refs.issue(result);
+            notifications.deliver(result);
+            org.mockito.Mockito.verify(sender).send(result,refs.current(91102,Kind.LEAVE,91005,false),resultRef,List.of(91004L));
+            assertEquals(true,refs.detail(applicant,resultRef).get("resultOnly"));
+            assertThrows(ManagementException.class,()->refs.detail(manager,resultRef));
+            assertThrows(ManagementException.class,()->refs.decide(applicant,resultRef,new Decision(true,"",0,"REJECTED")));
+            notifications.configure(manager, false);
+            notifications.deliver(event);
+            org.mockito.Mockito.verify(sender, org.mockito.Mockito.times(2)).send(event,node,ref,List.of(91002L));
+        });
+    }
+
+    @Test
+    void salesReferenceRejectsOldRevisionEvenIfStatusReturnsToPending() {
+        scenario(() -> {
+            var users=new UserAccountRepository(db,"XINHE");
+            var refs=new ApprovalReferences(db,users,center,null);
+            var manager=users.toManagementUser(users.findById(91002),91102L);
+            var event=new ApprovalReminder(91102,Kind.SALES,91005,"PENDING_APPROVAL",ApprovalReminder.Trigger.AUTOMATIC);
+            var first=refs.issue(event);
+            assertNotNull(refs.detail(manager,first).get("data"));
+            db.update("UPDATE crm_sales_order SET version=2 WHERE company_id=91102 AND id=91005");
+            assertThrows(ManagementException.class,()->refs.detail(manager,first));
+            assertThrows(ManagementException.class,()->refs.decide(manager,first,new Decision(false,"退回",2,"PENDING_APPROVAL")));
+            var second=refs.issue(new ApprovalReminder(91102,Kind.SALES,91005,"PENDING_APPROVAL",ApprovalReminder.Trigger.AUTOMATIC,2));
+            assertNotEquals(first,second);
+            refs.decide(manager,second,new Decision(false,"退回",2,"PENDING_APPROVAL"));
+            assertThrows(ManagementException.class,()->refs.detail(manager,second));
+        });
+    }
+
+    @Test
+    void batchUsesBoundIdentitiesAndSharedLinkAndSkipsUnboundAccounts() {
+        scenario(() -> {
+            db.update("""
+                INSERT INTO sys_feishu_identity(tenant_key,feishu_user_id,feishu_name,user_id,identity_group)
+                VALUES ('tenant','f-manager','经理',91001,91001),('tenant','f-other','主管',91003,91003)
+                """);
+            var client=org.mockito.Mockito.mock(FeishuBotClient.class);
+            var sender=new FeishuApprovalSender(db,client,java.net.URI.create("https://nexus.test/login"),"tenant","app",true);
+            var e=new ApprovalReminder(91102,Kind.LEAVE,91005,"PENDING_FINAL",ApprovalReminder.Trigger.AUTOMATIC);
+            var n=new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,"2026-12-01 10:00",null,false);
+            sender.send(e,n,"shared-ref",List.of(91001L,91002L,91003L,91004L));
+            var card=org.mockito.ArgumentCaptor.forClass(Object.class);
+            org.mockito.Mockito.verify(client).send(org.mockito.ArgumentMatchers.eq("shared-ref"),org.mockito.ArgumentMatchers.eq("user_id"),
+                org.mockito.ArgumentMatchers.eq(List.of("f-manager","f-other")),card.capture(),org.mockito.ArgumentMatchers.anyString());
+            assertTrue(card.getValue().toString().contains("https://nexus.test/a/shared-ref"));
+            assertTrue(card.getValue().toString().contains("终审"));
+            sender.send(e,n,"unbound-ref",List.of(91004L));
+            org.mockito.Mockito.verifyNoMoreInteractions(client);
         });
     }
 

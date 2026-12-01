@@ -55,8 +55,8 @@ class AttendanceLeaveMySqlTest {
         transactionManager = new DataSourceTransactionManager(dataSource);
         transaction = new TransactionTemplate(transactionManager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-        attendance = new AttendanceService(db);
-        leave = new AttendanceLeaveService(db, attendance);
+        attendance = new AttendanceService(db, event -> {});
+        leave = new AttendanceLeaveService(db, attendance, event -> {});
 
         db.update("INSERT INTO sys_company(id,company_code,company_name) VALUES (?,'LEAVE_TEST','请假测试公司')", COMPANY);
         for (var user : List.of(EMPLOYEE, MANAGER, ADMIN, actor(8404, COMPANY, true))) {

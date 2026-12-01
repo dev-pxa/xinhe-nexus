@@ -76,6 +76,14 @@ public class ApprovalCenterService {
         };
     }
 
+    boolean hasPendingTask(ManagementUser actor, Kind type, long id) {
+        String sql = source(type, actor);
+        if (sql == null) return false;
+        var args = new HashMap<>(bindings(actor));
+        args.put("id", id);
+        return !db.queryForList("SELECT id FROM (" + sql + ") q WHERE id=:id", args).isEmpty();
+    }
+
     private Map<String, Object> bindings(ManagementUser actor) {
         return Map.of("actor", actor.id(), "company", actor.companyId(), "admin",
             actor.roles().contains("COMPANY_ADMIN"), "companyName", actor.companyName(), "finalApprove",
@@ -165,22 +173,27 @@ public class ApprovalCenterService {
     @Transactional(readOnly = true)
     public Map<String, Object> detail(ManagementUser user, long company, long account, Kind type, long id) {
         var task = pending(user, company, account, type, id);
-        var args = Map.of("company", company, "id", id);
-        var data = switch (type) {
-            case EXPENSE -> expense.detail(task.actor(), id);
-            case LEAVE -> leave.detail(task.actor(), id);
-            case SALES -> sales.orderDetail(task.actor(), id);
+        task.row().put("type", type.name());
+        var data = documentData(task.actor(), type, id);
+        return Map.of("companyName", task.actor().companyName(), "task", task.row(), "data", data);
+    }
+
+    Map<String,Object> documentData(ManagementUser actor, Kind type, long id) {
+        var args = Map.of("company", actor.companyId(), "id", id);
+        return switch (type) {
+            case EXPENSE -> expense.detail(actor, id);
+            case LEAVE -> leave.detail(actor, id);
+            case SALES -> sales.orderDetail(actor, id);
             case PROFILE ->
-                db.queryForMap("SELECT before_data beforeData,after_data afterData FROM "
+                db.queryForMap("SELECT review_comment reviewComment,before_data beforeData,after_data afterData FROM "
                                + "hr_employee_profile_change_request WHERE company_id=:company AND id=:id",
                     args);
             case CORRECTION ->
-                db.queryForMap("SELECT attendance_date attendanceDate,requested_punch_time "
+                db.queryForMap("SELECT review_comment reviewComment,attendance_date attendanceDate,requested_punch_time "
                                + "requestedPunchTime,punch_type punchType,location_address locationAddress,reason "
                                + "FROM oa_attendance_correction_request WHERE company_id=:company AND id=:id",
                     args);
         };
-        return Map.of("companyName", task.actor().companyName(), "task", task.row(), "data", data);
     }
 
     @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
@@ -224,6 +237,10 @@ public class ApprovalCenterService {
     public org.springframework.http.ResponseEntity<org.springframework.core.io.Resource> receipt(
         ManagementUser user, long company, long account, long id, long attachment) {
         var actor = pending(user, company, account, Kind.EXPENSE, id).actor();
+        return documentReceipt(actor, id, attachment);
+    }
+
+    org.springframework.http.ResponseEntity<org.springframework.core.io.Resource> documentReceipt(ManagementUser actor, long id, long attachment) {
         var matching = db.queryForList(
             "SELECT id FROM oa_expense_attachment WHERE claim_id=:id AND id=:attachment AND deleted_at IS NULL",
             Map.of("id", id, "attachment", attachment));

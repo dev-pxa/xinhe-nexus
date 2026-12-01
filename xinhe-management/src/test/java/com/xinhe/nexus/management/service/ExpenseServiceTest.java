@@ -25,7 +25,7 @@ class ExpenseServiceTest {
     @BeforeEach
     void setup() {
         db = mock(JdbcTemplate.class);
-        service = new ExpenseService(db, "/tmp/xinhe-expense-test");
+        service = new ExpenseService(db, "/tmp/xinhe-expense-test", event -> {});
     }
 
     @Test

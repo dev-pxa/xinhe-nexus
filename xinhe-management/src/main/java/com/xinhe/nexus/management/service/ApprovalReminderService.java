@@ -1,0 +1,135 @@
+package com.xinhe.nexus.management.service;
+
+import com.xinhe.nexus.management.auth.ManagementUser;
+import com.xinhe.nexus.management.auth.UserAccountRepository;
+import com.xinhe.nexus.management.service.ApprovalCenterService.Kind;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionalEventListener;
+
+import java.util.List;
+
+@Service
+public class ApprovalReminderService {
+    private static final Logger log = LoggerFactory.getLogger(ApprovalReminderService.class);
+    private final JdbcTemplate db;
+    private final UserAccountRepository accounts;
+    private final ApprovalCenterService approvals;
+    private final ApplicationEventPublisher events;
+    private final FeishuApprovalSender sender;
+    private final ApprovalReferences refs;
+
+    public ApprovalReminderService(
+            JdbcTemplate db,
+            UserAccountRepository accounts,
+            ApprovalCenterService approvals,
+            ApplicationEventPublisher events,
+            FeishuApprovalSender sender,
+            ApprovalReferences refs) {
+        this.refs = refs;
+        this.sender = sender;
+        this.db = db;
+        this.accounts = accounts;
+        this.approvals = approvals;
+        this.events = events;
+    }
+
+    public boolean enabled(Long company) {
+        return company != null
+                && Boolean.TRUE.equals(
+                        db.queryForObject(
+                                "SELECT approval_feishu_reminders FROM sys_company WHERE id=?",
+                                Boolean.class,
+                                company));
+    }
+
+    public void configure(ManagementUser user, boolean enabled) {
+        if (user.companyId() == null || !user.roles().contains("COMPANY_ADMIN"))
+            throw new ManagementException(HttpStatus.FORBIDDEN, "需要公司管理员权限");
+        db.update(
+                "UPDATE sys_company SET approval_feishu_reminders=? WHERE id=?",
+                enabled,
+                user.companyId());
+    }
+
+    @Transactional
+    public void nudge(ManagementUser user, Kind kind, long id, String expectedNode) {
+        if (!enabled(user.companyId()))
+            throw new ManagementException(HttpStatus.CONFLICT, "公司未开启审核飞书提醒");
+        var node = refs.current(user.companyId(), kind, id, false);
+        if (node == null || node.owner() != user.id())
+            throw new ManagementException(HttpStatus.NOT_FOUND, "申请不存在或无权操作");
+        if (!node.status().equals(expectedNode)
+                || !List.of(
+                                "PENDING_MANAGER",
+                                "PENDING_FINAL",
+                                "PENDING",
+                                "REVIEWING",
+                                "PENDING_APPROVAL")
+                        .contains(expectedNode))
+            throw new ManagementException(HttpStatus.CONFLICT, "审核节点已变化，请刷新页面");
+        events.publishEvent(
+                new ApprovalReminder(
+                        user.companyId(),
+                        kind,
+                        id,
+                        expectedNode,
+                        ApprovalReminder.Trigger.NUDGE,
+                        node.revision()));
+    }
+
+    @Async
+    @TransactionalEventListener
+    public void deliver(ApprovalReminder event) {
+        try {
+            if (!enabled(event.company())) return;
+            var node = refs.current(event.company(), event.kind(), event.id(), false);
+            if (node == null
+                    || node.revision() != event.revision()
+                    || !node.status().equals(event.node())) return;
+            if (event.result()) {
+                sender.send(event, node, refs.issue(event), List.of(node.owner()));
+                return;
+            }
+            List<Long> candidates =
+                    node.reviewer() != null
+                            ? List.of(node.reviewer())
+                            : db.queryForList(
+                                    """
+SELECT DISTINCT user_id FROM sys_user_company
+WHERE company_id=? AND status='ENABLED' AND deleted_at IS NULL AND user_id<>?
+""",
+                                    Long.class,
+                                    event.company(),
+                                    node.owner());
+            var recipients = new java.util.ArrayList<Long>();
+            for (long recipient : candidates) {
+                try {
+                    var account = accounts.findById(recipient);
+                    if (account == null || !"ENABLED".equals(account.status())) continue;
+                    var actor = accounts.toManagementUser(account, event.company());
+                    if (actor == null || !approvals.hasPendingTask(actor, event.kind(), event.id()))
+                        continue;
+                    recipients.add(recipient);
+                } catch (RuntimeException failure) {
+                    log.warn(
+                            "feishu_approval_failed event={} recipient={}",
+                            event,
+                            recipient,
+                            failure);
+                }
+            }
+            if (!recipients.isEmpty()) sender.send(event, node, refs.issue(event), recipients);
+            else log.warn("feishu_approval_no_recipient event={}", event);
+        } catch (RuntimeException failure) {
+            log.warn("feishu_approval_failed event={}", event, failure);
+        }
+    }
+}

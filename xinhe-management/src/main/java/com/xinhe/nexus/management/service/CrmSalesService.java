@@ -1,5 +1,7 @@
 package com.xinhe.nexus.management.service;
 
+import org.springframework.context.ApplicationEventPublisher;
+import com.xinhe.nexus.management.service.ApprovalCenterService.Kind;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import java.math.BigDecimal;
 import java.sql.Statement;
@@ -18,7 +20,12 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class CrmSalesService {
     private final JdbcTemplate db;
-    public CrmSalesService(JdbcTemplate db) { this.db = db; }
+    private final ApplicationEventPublisher events;
+
+    public CrmSalesService(JdbcTemplate db, ApplicationEventPublisher events) {
+        this.events = events;
+        this.db = db;
+    }
 
     /** CRM开单商品选择器，仅暴露开单所需的已启用商品，不要求销售人员拥有ERP模块权限。 */
     public List<Map<String,Object>> orderProducts(ManagementUser u) {
@@ -111,6 +118,7 @@ public class CrmSalesService {
         BigDecimal total=replaceLines(u,id,input.lines());
         db.update("UPDATE crm_sales_order SET total_amount=? WHERE company_id=? AND id=?",total,u.companyId(),id);
         log(u,id,"SUBMIT",null,"PENDING_APPROVAL",null);
+        events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "PENDING_APPROVAL", ApprovalReminder.Trigger.AUTOMATIC));
         return Map.of("id",id,"applicationNo",applicationNo,"approvalStatus","PENDING_APPROVAL","totalAmount",total);
     }
 
@@ -128,6 +136,7 @@ public class CrmSalesService {
         int changed=db.update("UPDATE crm_sales_order SET customer_id=?,customer_name_snapshot=?,phone_snapshot=?,shipping_address_snapshot=?,total_amount=?,remark=?,approver_user_id=?,approval_status='PENDING_APPROVAL',approval_comment=NULL,approved_at=NULL,version=version+1,updated_by=? WHERE company_id=? AND id=? AND version=?",input.customerId(),customer.get("customerName"),trim(input.phone()),trim(input.shippingAddress()),total,trim(input.remark()),approver,u.id(),u.companyId(),id,input.version()==null?((Number)rows.get(0).get("version")).intValue():input.version());
         if(changed!=1)throw new ManagementException(HttpStatus.CONFLICT,"订单已被其他人修改，请刷新后重试");
         log(u,id,"RESUBMIT",from,"PENDING_APPROVAL",null);
+        events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "PENDING_APPROVAL", ApprovalReminder.Trigger.AUTOMATIC, ((Number) rows.get(0).get("version")).intValue() + 1));
         return order(u,id);
     }
 
@@ -151,7 +160,9 @@ public class CrmSalesService {
         }
         if(!canManageOrder(u,id))throw new ManagementException(HttpStatus.FORBIDDEN,"你不是该销售人员组织链上的负责人，无权审批此订单");
         String safeOpinion=sanitizeRichText(opinion);
-        if(!approve){db.update("UPDATE crm_sales_order SET approval_status='REJECTED',approval_comment=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,u.id(),u.companyId(),id);log(u,id,"REJECT","PENDING_APPROVAL","REJECTED",safeOpinion);return orderDetail(u,id);}
+        if(!approve){db.update("UPDATE crm_sales_order SET approval_status='REJECTED',approval_comment=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,u.id(),u.companyId(),id);log(u,id,"REJECT","PENDING_APPROVAL","REJECTED",safeOpinion);
+            events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "REJECTED", ApprovalReminder.Trigger.RESULT, ((Number) order.get("version")).intValue()+1));
+return orderDetail(u,id);}
         String orderNo="SO-"+String.format("%08d",nextNumber(u.companyId(),"SALES_ORDER"));
         GeneratedKeyHolder key=new GeneratedKeyHolder();
         db.update(c->{var ps=c.prepareStatement("INSERT INTO erp_sales_fulfillment_order(company_id,crm_sales_order_id,order_no,customer_id,customer_name_snapshot,phone_snapshot,shipping_address_snapshot,salesperson_user_id,total_amount,remark,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",Statement.RETURN_GENERATED_KEYS);ps.setLong(1,u.companyId());ps.setLong(2,id);ps.setString(3,orderNo);if(order.get("customer_id")==null)ps.setNull(4,java.sql.Types.BIGINT);else ps.setLong(4,((Number)order.get("customer_id")).longValue());ps.setString(5,(String)order.get("customer_name_snapshot"));ps.setString(6,(String)order.get("phone_snapshot"));ps.setString(7,(String)order.get("shipping_address_snapshot"));ps.setLong(8,((Number)order.get("salesperson_user_id")).longValue());ps.setBigDecimal(9,(BigDecimal)order.get("total_amount"));ps.setString(10,(String)order.get("remark"));ps.setLong(11,u.id());ps.setLong(12,u.id());return ps;},key);
@@ -159,6 +170,8 @@ public class CrmSalesService {
         db.update("INSERT INTO erp_sales_fulfillment_line(company_id,order_id,line_no,product_id,product_code_snapshot,product_name_snapshot,category_name_snapshot,product_model_snapshot,product_specification_snapshot,quantity,unit_price,amount) SELECT company_id,?,line_no,product_id,product_code_snapshot,product_name_snapshot,category_name_snapshot,product_model_snapshot,product_specification_snapshot,quantity,unit_price,amount FROM crm_sales_order_line WHERE company_id=? AND order_id=?",erpId,u.companyId(),id);
         db.update("UPDATE crm_sales_order SET approval_status='APPROVED',approval_comment=?,approved_at=NOW(),erp_order_id=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,erpId,u.id(),u.companyId(),id);
         log(u,id,"APPROVE_SYNC_ERP","PENDING_APPROVAL","APPROVED",safeOpinion);
+            events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "APPROVED", ApprovalReminder.Trigger.RESULT, ((Number) order.get("version")).intValue()+1));
+
         return Map.of("id",id,"approvalStatus","APPROVED","erpOrderId",erpId,"orderNo",orderNo);
     }
 

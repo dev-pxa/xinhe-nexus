@@ -23,7 +23,7 @@ class AttendanceServiceAuthorizationTest {
     @Test
     void employeePunchRequiresLocation() {
         JdbcTemplate db = mock(JdbcTemplate.class);
-        AttendanceService service = new AttendanceService(db);
+        AttendanceService service = new AttendanceService(db, event -> {});
         ManagementUser employee = new ManagementUser(10L, 8L, "测试公司", "employee", "员工", List.of("EMPLOYEE"), List.of(), false, 1L);
 
         ManagementException exception = assertThrows(ManagementException.class,
@@ -36,7 +36,7 @@ class AttendanceServiceAuthorizationTest {
     @Test
     void allAttendanceRequiresExplicitPermissionForNonAdmin() {
         JdbcTemplate db = mock(JdbcTemplate.class);
-        AttendanceService service = new AttendanceService(db);
+        AttendanceService service = new AttendanceService(db, event -> {});
         ManagementUser employee = new ManagementUser(10L, 8L, "测试公司", "employee", "员工", List.of("EMPLOYEE"), List.of(), false, 1L);
 
         assertThrows(ManagementException.class,
@@ -63,7 +63,7 @@ class AttendanceServiceAuthorizationTest {
     @Test
     void webPunchImmediatelyWritesAndReturnsTheDailySummary() {
         JdbcTemplate db = mock(JdbcTemplate.class);
-        AttendanceService service = new AttendanceService(db);
+        AttendanceService service = new AttendanceService(db, event -> {});
         LocalDate date = LocalDate.of(2026, 11, 23);
         LocalDateTime time = LocalDateTime.of(2026, 11, 23, 9, 15);
         Map<String, Object> summary = Map.of(

@@ -35,7 +35,7 @@ class ApprovalChainMySqlTest {
         Flyway.configure().dataSource(source).load().migrate();
         db=new JdbcTemplate(source);
         tx=new TransactionTemplate(new DataSourceTransactionManager(source));
-        expense=new ExpenseService(db,"/tmp/approval-chain-test");
+        expense=new ExpenseService(db,"/tmp/approval-chain-test", event -> {});
     }
 
     private void seed() {
@@ -134,6 +134,25 @@ class ApprovalChainMySqlTest {
             expense.review(HEAD,rejected,"REJECT","补充材料",version(EMPLOYEE,rejected));
             assertEquals(0L,db.queryForObject("SELECT COUNT(*) FROM oa_expense_approval_node WHERE claim_id=? AND status='PENDING'",Long.class,rejected));
             status.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void createsRemindersOnlyOnEntryToAnApprovalStage() {
+        var events = new java.util.ArrayList<Object>();
+        var notifyingExpense = new ExpenseService(db, "/tmp/approval-chain-test", events::add);
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seed();
+            long id = claim(EMPLOYEE);
+            notifyingExpense.submit(EMPLOYEE, id, version(EMPLOYEE, id));
+            notifyingExpense.review(HEAD, id, "APPROVE", "", version(EMPLOYEE, id));
+            notifyingExpense.review(FINANCE, id, "APPROVE", "", version(EMPLOYEE, id));
+            assertEquals(List.of(
+                new ApprovalReminder(12000, ApprovalCenterService.Kind.EXPENSE, id, "PENDING", ApprovalReminder.Trigger.AUTOMATIC, 1),
+                new ApprovalReminder(12000, ApprovalCenterService.Kind.EXPENSE, id, "REVIEWING", ApprovalReminder.Trigger.AUTOMATIC, 1),
+                new ApprovalReminder(12000, ApprovalCenterService.Kind.EXPENSE, id, "APPROVED", ApprovalReminder.Trigger.RESULT, 1)
+            ), events);
         });
     }
 

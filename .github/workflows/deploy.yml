@@ -61,6 +61,7 @@ jobs:
           FEISHU_APP_ID: ${{ vars.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_TENANT_KEY: ${{ vars.FEISHU_TENANT_KEY }}
+          FEISHU_REMINDERS_LIVE: ${{ vars.FEISHU_REMINDERS_LIVE || 'false' }}
           FEISHU_REDIRECT_URI: ${{ vars.FEISHU_REDIRECT_URI || 'https://nexus.glowlink.ren/api/auth/feishu/callback' }}
           XINHE_SECURE_COOKIE: ${{ vars.XINHE_SECURE_COOKIE || 'true' }}
         shell: bash
@@ -85,7 +86,7 @@ jobs:
           python3 - <<'PYENV'
           import os
           keys = ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_TENANT_KEY",
-                  "FEISHU_REDIRECT_URI", "XINHE_SECURE_COOKIE")
+                  "FEISHU_REDIRECT_URI", "FEISHU_REMINDERS_LIVE", "XINHE_SECURE_COOKIE")
           with open(".env", "a", encoding="utf-8") as env_file:
               for key in keys:
                   value = os.environ[key]

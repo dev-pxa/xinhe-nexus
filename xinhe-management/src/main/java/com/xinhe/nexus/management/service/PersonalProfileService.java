@@ -1,5 +1,7 @@
 package com.xinhe.nexus.management.service;
 
+import org.springframework.context.ApplicationEventPublisher;
+import com.xinhe.nexus.management.service.ApprovalCenterService.Kind;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import com.xinhe.nexus.management.auth.UserPhone;
 import java.security.MessageDigest;
@@ -27,7 +29,10 @@ public class PersonalProfileService {
     private final ObjectMapper objectMapper;
     private final ProfileDataCrypto profileDataCrypto;
 
-    public PersonalProfileService(JdbcTemplate db, ObjectMapper objectMapper, ProfileDataCrypto profileDataCrypto) {
+    private final ApplicationEventPublisher events;
+
+    public PersonalProfileService(JdbcTemplate db, ObjectMapper objectMapper, ProfileDataCrypto profileDataCrypto, ApplicationEventPublisher events) {
+        this.events = events;
         this.db = db;
         this.objectMapper = objectMapper;
         this.profileDataCrypto = profileDataCrypto;
@@ -84,6 +89,7 @@ public class PersonalProfileService {
                     actor.companyId(), current.get("id"), current.get("userId"), actor.id(), approver,
                     json(current), json(normalized));
             log(actor, "SUBMIT", ((Number) current.get("id")).longValue(), current, normalized);
+            events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.PROFILE, id, "PENDING", ApprovalReminder.Trigger.AUTOMATIC));
             return Map.of("id", id, "status", "PENDING", "approverUserId", approver);
         } catch (Exception ex) {
             if (ex instanceof ManagementException managementException) throw managementException;
@@ -113,6 +119,7 @@ public class PersonalProfileService {
             applyProfile(((Number) request.get("profile_id")).longValue(), ((Number) request.get("user_id")).longValue(), changes, actor.id());
         }
         db.update("UPDATE hr_employee_profile_change_request SET status=?,review_comment=?,reviewed_by=?,reviewed_at=NOW(),updated_at=NOW() WHERE company_id=? AND id=? AND status='PENDING'", approve ? "APPROVED" : "REJECTED", trim(comment), actor.id(), actor.companyId(), id);
+        events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.PROFILE, id, approve ? "APPROVED" : "REJECTED", ApprovalReminder.Trigger.RESULT, 0));
         return Map.of("id", id, "status", approve ? "APPROVED" : "REJECTED");
     }
 

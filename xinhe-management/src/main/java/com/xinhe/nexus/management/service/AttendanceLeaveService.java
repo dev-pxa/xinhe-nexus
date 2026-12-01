@@ -1,5 +1,7 @@
 package com.xinhe.nexus.management.service;
 
+import org.springframework.context.ApplicationEventPublisher;
+import com.xinhe.nexus.management.service.ApprovalCenterService.Kind;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -42,7 +44,10 @@ public class AttendanceLeaveService {
     private final JdbcTemplate db;
     private final AttendanceService attendance;
 
-    public AttendanceLeaveService(JdbcTemplate db, AttendanceService attendance) {
+    private final ApplicationEventPublisher events;
+
+    public AttendanceLeaveService(JdbcTemplate db, AttendanceService attendance, ApplicationEventPublisher events) {
+        this.events = events;
         this.db = db;
         this.attendance = attendance;
     }
@@ -105,6 +110,7 @@ public class AttendanceLeaveService {
                     VALUES(?,?,?,?)
                     """, id, attachment.fileName(), attachment.contentType(), attachment.bytes());
         }
+        events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, "PENDING_MANAGER", ApprovalReminder.Trigger.AUTOMATIC));
         return id;
     }
 
@@ -196,6 +202,10 @@ public class AttendanceLeaveService {
                     WHERE id=?
                     """, nextStatus, comment, id);
         }
+        if ("PENDING_FINAL".equals(nextStatus)) {
+            events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, nextStatus, ApprovalReminder.Trigger.AUTOMATIC));
+        }
+        if (!"PENDING_FINAL".equals(nextStatus)) events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, nextStatus, ApprovalReminder.Trigger.RESULT, 0));
         if (!decision.approve()) releaseDays(id);
         if ("APPROVED".equals(nextStatus)) recalculateApprovedDays(actor.companyId(), applicant, end, approvedDays);
     }

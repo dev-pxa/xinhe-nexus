@@ -1,5 +1,7 @@
 package com.xinhe.nexus.management.service;
 
+import org.springframework.context.ApplicationEventPublisher;
+import com.xinhe.nexus.management.service.ApprovalCenterService.Kind;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -30,8 +32,11 @@ public class ExpenseService {
     private final JdbcTemplate jdbcTemplate;
     private final Path uploadRoot;
 
+    private final ApplicationEventPublisher events;
+
     public ExpenseService(JdbcTemplate jdbcTemplate,
-                          @Value("${xinhe.expense.upload-dir:/data/uploads/expense}") String uploadDir) {
+                          @Value("${xinhe.expense.upload-dir:/data/uploads/expense}") String uploadDir, ApplicationEventPublisher events) {
+        this.events = events;
         this.jdbcTemplate = jdbcTemplate;
         this.uploadRoot = Path.of(uploadDir);
     }
@@ -209,6 +214,7 @@ public class ExpenseService {
                 """, directFinal ? "REVIEWING" : "PENDING", firstNode.get("reviewerUserId"), firstNode.get("applicantOrgId"),
                 nextRound, claimId, version);
         if (updated != 1) throw conflict();
+        events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, directFinal ? "REVIEWING" : "PENDING", ApprovalReminder.Trigger.AUTOMATIC, nextRound));
     }
 
     @Transactional
@@ -296,6 +302,8 @@ public class ExpenseService {
                     """, claimId, version, status);
             if (updated != 1) throw conflict();
             cancelRemainingNodes(claimId, claim.get("approval_round"), "前序节点已驳回");
+            events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, "REJECTED", ApprovalReminder.Trigger.RESULT, ((Number) claim.get("approval_round")).intValue()));
+
             return;
         }
         if ("REVIEWING".equals(status) || canFinalApprove(user)) {
@@ -307,6 +315,8 @@ public class ExpenseService {
                     """, claimId, version, status);
             if (updated != 1) throw conflict();
             cancelRemainingNodes(claimId, claim.get("approval_round"), "负责人已完成最终审批");
+            events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, "APPROVED", ApprovalReminder.Trigger.RESULT, ((Number) claim.get("approval_round")).intValue()));
+
         } else {
             int updated = jdbcTemplate.update("""
                     UPDATE oa_expense_claim
@@ -315,6 +325,7 @@ public class ExpenseService {
                     WHERE id = ? AND version = ? AND status = 'PENDING'
                     """, claimId, version);
             if (updated != 1) throw conflict();
+            events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, "REVIEWING", ApprovalReminder.Trigger.AUTOMATIC, ((Number) claim.get("approval_round")).intValue()));
         }
     }
 

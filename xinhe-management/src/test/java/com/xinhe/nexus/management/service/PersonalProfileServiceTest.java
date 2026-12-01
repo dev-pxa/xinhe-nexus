@@ -15,7 +15,7 @@ class PersonalProfileServiceTest {
     @Test
     @SuppressWarnings("unchecked")
     void blankApprovalFieldsAreDroppedBeforeCreatingRequest() throws Exception {
-        PersonalProfileService service = new PersonalProfileService(mock(JdbcTemplate.class), new ObjectMapper(), new ProfileDataCrypto("test-profile-key"));
+        PersonalProfileService service = new PersonalProfileService(mock(JdbcTemplate.class), new ObjectMapper(), new ProfileDataCrypto("test-profile-key"), event -> {});
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("gender", "FEMALE");
         input.put("birthDate", "   ");
