@@ -15,6 +15,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 @Service
 public class ApprovalReminderService {
@@ -60,7 +62,7 @@ public class ApprovalReminderService {
     }
 
     @Transactional
-    public void nudge(ManagementUser user, Kind kind, long id, String expectedNode) {
+    public String nudge(ManagementUser user, Kind kind, long id, String expectedNode) {
         if (!enabled(user.companyId()))
             throw new ManagementException(HttpStatus.CONFLICT, "公司未开启审核飞书提醒");
         var node = refs.current(user.companyId(), kind, id, false);
@@ -75,6 +77,7 @@ public class ApprovalReminderService {
                                 "PENDING_APPROVAL")
                         .contains(expectedNode))
             throw new ManagementException(HttpStatus.CONFLICT, "审核节点已变化，请刷新页面");
+        String attempt = UUID.randomUUID().toString();
         events.publishEvent(
                 new ApprovalReminder(
                         user.companyId(),
@@ -82,7 +85,39 @@ public class ApprovalReminderService {
                         id,
                         expectedNode,
                         ApprovalReminder.Trigger.NUDGE,
-                        node.revision()));
+                        node.revision(),
+                        attempt));
+        return attempt;
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> history(ManagementUser user, Long company, Kind kind, long id) {
+        Long target = company == null ? user.companyId() : company;
+        if (target == null) throw new ManagementException(HttpStatus.NOT_FOUND, "无权查看提醒记录");
+        var node = refs.current(target, kind, id, false);
+        boolean own = node != null && target.equals(user.companyId()) && node.owner() == user.id();
+        if (node == null
+                || (!own
+                        && accounts.approvalAccounts(user).stream()
+                                .filter(a -> target.equals(a.companyId()))
+                                .noneMatch(
+                                        a ->
+                                                a.id() == node.owner()
+                                                        || approvals.hasPendingTask(a, kind, id))))
+            throw new ManagementException(HttpStatus.NOT_FOUND, "无权查看提醒记录");
+        var rows =
+                db.queryForList(
+                        """
+SELECT attempt, revision, node, trigger_type AS triggerType, recipient_name AS name,
+       CASE WHEN status='SENDING' AND updated_at < NOW() - INTERVAL 5 MINUTE
+            THEN 'UNKNOWN' ELSE status END AS status,
+       DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS time
+FROM approval_reminder_delivery
+WHERE company_id=? AND kind=? AND document_id=?
+ORDER BY started_at DESC, id DESC
+""",
+                        target, kind.name(), id);
+        return Map.of("enabled", enabled(target), "revision", node.revision(), "records", rows);
     }
 
     @Async

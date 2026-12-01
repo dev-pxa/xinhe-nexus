@@ -153,6 +153,7 @@ SELECT ref FROM approval_reference WHERE company_id=? AND kind=? AND document_id
         var e = r.event();
         if (!e.result()) return center.detail(user, e.company(), r.actor().id(), e.kind(), e.id());
         var task = new HashMap<String, Object>();
+        task.put("companyId",e.company());
         task.put("type", e.kind());
         task.put("id", e.id());
         task.put("node", e.node());

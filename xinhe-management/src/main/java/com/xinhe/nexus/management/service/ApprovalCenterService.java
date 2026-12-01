@@ -173,6 +173,7 @@ public class ApprovalCenterService {
     @Transactional(readOnly = true)
     public Map<String, Object> detail(ManagementUser user, long company, long account, Kind type, long id) {
         var task = pending(user, company, account, type, id);
+        task.row().put("companyId",company);
         task.row().put("type", type.name());
         var data = documentData(task.actor(), type, id);
         return Map.of("companyName", task.actor().companyName(), "task", task.row(), "data", data);

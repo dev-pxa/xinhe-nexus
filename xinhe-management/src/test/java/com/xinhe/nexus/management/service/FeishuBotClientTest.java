@@ -54,7 +54,9 @@ class FeishuBotClientTest {
                         response =
                                 reject.getAndSet(false)
                                         ? "{\"code\":99991663}"
-                                        : "{\"code\":0,\"data\":{\"message_id\":\"test-message\"}}";
+                                        : ex.getRequestURI().getPath().contains("batch_send")
+                                                ? "{\"code\":0,\"data\":{\"invalid_user_ids\":[\"b\"]}}"
+                                                : "{\"code\":0,\"data\":{\"message_id\":\"test-message\"}}";
                     }
                     byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
                     ex.sendResponseHeaders(200, bytes.length);
@@ -86,7 +88,8 @@ class FeishuBotClientTest {
                     json.readTree(sent.getFirst().path("content").asString())
                             .path("schema")
                             .asString());
-            client.send("ref", "user_id", List.of("a", "b"), card, "unused");
+            assertEquals(
+                    Set.of("b"), client.send("ref", "user_id", List.of("a", "b"), card, "unused"));
             assertEquals(2, sent.getLast().path("user_ids").size());
             assertEquals("/open-apis/message/v4/batch_send/", paths.getLast());
             assertTrue(sent.getLast().path("card").isObject());

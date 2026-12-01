@@ -36,38 +36,82 @@ class FeishuApprovalSender {
     }
 
     void send(ApprovalReminder e, ApprovalReferences.Node node, String ref, List<Long> accounts) {
-        var groups = new LinkedHashMap<String, Set<String>>();
+        String attempt = e.attempt() == null ? UUID.randomUUID().toString() : e.attempt();
+        try {
+            db.batchUpdate(
+                    """
+INSERT INTO approval_reminder_delivery
+  (company_id,kind,document_id,revision,node,attempt,trigger_type,recipient,recipient_name,status)
+SELECT ?,?,?,?,?,?,?,id,display_name,'SENDING' FROM sys_user WHERE id=?
+""",
+                    accounts,
+                    200,
+                    (ps, account) -> {
+                        ps.setLong(1, e.company());
+                        ps.setString(2, e.kind().name());
+                        ps.setLong(3, e.id());
+                        ps.setInt(4, e.revision());
+                        ps.setString(5, e.node());
+                        ps.setString(6, attempt);
+                        ps.setString(7, e.trigger().name());
+                        ps.setLong(8, account);
+                    });
+        } catch (RuntimeException failure) {
+            log.warn("feishu_history_failed attempt={}", attempt, failure);
+        }
+        var groups = new LinkedHashMap<String, Map<String, List<Long>>>();
         for (long account : accounts) {
-            var ids =
-                    db.queryForList(
-                            """
-SELECT i.feishu_user_id,i.open_id FROM sys_user target JOIN sys_user bound
+            try {
+                var ids =
+                        db.queryForList(
+                                """
+SELECT i.feishu_user_id,i.open_id,i.app_id FROM sys_user target JOIN sys_user bound
 ON (bound.id=target.id OR bound.account_link_id=target.account_link_id)
 JOIN sys_feishu_identity i ON i.user_id=bound.id AND i.tenant_key=?
 WHERE target.id=? AND bound.deleted_at IS NULL AND bound.status='ENABLED'
-AND (i.feishu_user_id IS NOT NULL OR i.app_id=?)
 """,
-                            tenant,
+                                tenant,
+                                account);
+                if (ids.size() != 1) {
+                    log.warn(
+                            "feishu_binding_unavailable attempt={} recipient={} matches={}",
+                            attempt,
                             account,
-                            app);
-            if (ids.size() != 1) {
+                            ids.size());
+                    outcome(attempt, List.of(account), ids.isEmpty() ? "UNBOUND" : "UNAVAILABLE");
+                    continue;
+                }
+                var row = ids.getFirst();
+                boolean legacy = row.get("feishu_user_id") == null;
+                if (legacy && !app.equals(row.get("app_id"))) {
+                    outcome(attempt, List.of(account), "UNAVAILABLE");
+                    continue;
+                }
+                String id = (String) row.get(legacy ? "open_id" : "feishu_user_id");
+                groups.computeIfAbsent(legacy ? "open_id" : "user_id", k -> new TreeMap<>())
+                        .computeIfAbsent(id, k -> new ArrayList<>())
+                        .add(account);
+            } catch (RuntimeException failure) {
                 log.warn(
-                        "feishu_binding_unavailable event={} recipient={} matches={}",
-                        e,
+                        "feishu_binding_check_failed attempt={} recipient={}",
+                        attempt,
                         account,
-                        ids.size());
-                continue;
+                        failure);
+                outcome(attempt, List.of(account), "FAILED");
             }
-            var row = ids.getFirst();
-            boolean legacy = row.get("feishu_user_id") == null;
-            String id = (String) row.get(legacy ? "open_id" : "feishu_user_id");
-            groups.computeIfAbsent(legacy ? "open_id" : "user_id", k -> new TreeSet<>()).add(id);
         }
         if (groups.isEmpty()) return;
-        String url = origin.resolve("/a/" + ref).toString();
-        var card = card(e, node, url);
+        Map<String, Object> card;
+        try {
+            card = card(e, node, origin.resolve("/a/" + ref).toString());
+        } catch (RuntimeException failure) {
+            log.warn("feishu_approval_card_failed attempt={}", attempt, failure);
+            for (var group : groups.values())
+                for (var recipients : group.values()) outcome(attempt, recipients, "FAILED");
+            return;
+        }
         for (var group : groups.entrySet()) {
-            var ids = List.copyOf(group.getValue());
+            var ids = List.copyOf(group.getValue().keySet());
             for (int i = 0; i < ids.size(); i += 200) {
                 var chunk = ids.subList(i, Math.min(i + 200, ids.size()));
                 String uuid =
@@ -77,30 +121,62 @@ AND (i.feishu_user_id IS NOT NULL OR i.app_id=?)
                                                 (ref + ":" + chunk.getFirst())
                                                         .getBytes(StandardCharsets.UTF_8))
                                         .toString();
+                Set<String> rejected = Set.of();
+                String status = "MOCK";
                 try {
                     if (live) {
                         log.info(
-                                "feishu_approval_dispatch event={} ref={} count={}",
+                                "feishu_approval_dispatch event={} ref={} attempt={} count={}",
                                 e,
                                 ref,
+                                attempt,
                                 chunk.size());
-                        client.send(ref, group.getKey(), chunk, card, uuid);
+                        rejected = client.send(ref, group.getKey(), chunk, card, uuid);
+                        status = "SENT";
                     } else
                         log.info(
-                                "feishu_approval_mock event={} count={} url={}",
+                                "feishu_approval_mock event={} attempt={} count={}",
                                 e,
-                                chunk.size(),
-                                url);
+                                attempt,
+                                chunk.size());
                 } catch (RuntimeException failure) {
                     log.warn(
-                            "feishu_approval_failed event={} ref={} count={} recipient_ids={}",
+                            "feishu_approval_failed event={} ref={} attempt={} count={}"
+                                + " recipient_ids={}",
                             e,
                             ref,
+                            attempt,
                             chunk.size(),
                             chunk,
                             failure);
+                    status = failure instanceof FeishuBotClient.Unconfirmed ? "UNKNOWN" : "FAILED";
                 }
+                var acceptedAccounts = new ArrayList<Long>();
+                var invalidAccounts = new ArrayList<Long>();
+                for (String id : chunk) {
+                    var bucket = rejected.contains(id) ? invalidAccounts : acceptedAccounts;
+                    bucket.addAll(group.getValue().get(id));
+                }
+                if (!acceptedAccounts.isEmpty()) outcome(attempt, acceptedAccounts, status);
+                if (!invalidAccounts.isEmpty()) outcome(attempt, invalidAccounts, "INVALID");
             }
+        }
+    }
+
+    private void outcome(String attempt, List<Long> accounts, String status) {
+        try {
+            db.batchUpdate(
+                    "UPDATE approval_reminder_delivery SET status=?,updated_at=CURRENT_TIMESTAMP(3)"
+                        + " WHERE attempt=? AND recipient=?",
+                    accounts,
+                    200,
+                    (ps, account) -> {
+                        ps.setString(1, status);
+                        ps.setString(2, attempt);
+                        ps.setLong(3, account);
+                    });
+        } catch (RuntimeException failure) {
+            log.warn("feishu_history_failed attempt={} status={}", attempt, status, failure);
         }
     }
 
@@ -121,7 +197,7 @@ WHERE claim_id=? AND approval_round=? AND status='REJECTED' ORDER BY sequence_no
             var isFinal =
                     db.queryForObject(
                             "SELECT final_acted_at IS NOT NULL FROM oa_attendance_leave_request"
-                                + " WHERE company_id=? AND id=?",
+                                    + " WHERE company_id=? AND id=?",
                             Boolean.class,
                             e.company(),
                             e.id());

@@ -160,14 +160,53 @@ class ApprovalCenterMySqlTest {
             var sender=new FeishuApprovalSender(db,client,java.net.URI.create("https://nexus.test/login"),"tenant","app",true);
             var e=new ApprovalReminder(91102,Kind.LEAVE,91005,"PENDING_FINAL",ApprovalReminder.Trigger.AUTOMATIC);
             var n=new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,"2026-12-01 10:00",null,false);
+            org.mockito.Mockito.when(client.send(org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyList(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn(Set.of("f-other"));
             sender.send(e,n,"shared-ref",List.of(91001L,91002L,91003L,91004L));
             var card=org.mockito.ArgumentCaptor.forClass(Object.class);
             org.mockito.Mockito.verify(client).send(org.mockito.ArgumentMatchers.eq("shared-ref"),org.mockito.ArgumentMatchers.eq("user_id"),
                 org.mockito.ArgumentMatchers.eq(List.of("f-manager","f-other")),card.capture(),org.mockito.ArgumentMatchers.anyString());
             assertTrue(card.getValue().toString().contains("https://nexus.test/a/shared-ref"));
             assertTrue(card.getValue().toString().contains("终审"));
+            assertEquals(List.of("SENT","SENT","INVALID","UNBOUND"),db.queryForList(
+                "SELECT status FROM approval_reminder_delivery WHERE company_id=91102 ORDER BY recipient",String.class));
+            var users = new UserAccountRepository(db, "XINHE");
+            var refs = new ApprovalReferences(db, users, center, null);
+            var reminders = new ApprovalReminderService(db,users,center,ignored -> {},sender,refs);
+            assertEquals(4, ((List<?>) reminders.history(login,91102L,Kind.LEAVE,91005).get("records")).size());
+            assertThrows(ManagementException.class, () -> reminders.history(login,91103L,Kind.LEAVE,91005));
+            assertThrows(ManagementException.class, () -> reminders.history(users.toManagementUser(users.findById(91003),91103L),91102L,Kind.LEAVE,91005));
             sender.send(e,n,"unbound-ref",List.of(91004L));
             org.mockito.Mockito.verifyNoMoreInteractions(client);
+        });
+    }
+
+    @Test
+    void mockFailureAndUncertainTransportStayDistinctAcrossNudges() {
+        scenario(() -> {
+            db.update("""
+                    INSERT INTO sys_feishu_identity(tenant_key,feishu_user_id,feishu_name,user_id,identity_group)
+                    VALUES ('tenant','f-manager','经理',91001,91001)
+                    """);
+            var client = org.mockito.Mockito.mock(FeishuBotClient.class);
+            var origin = java.net.URI.create("https://nexus.test/");
+            var node = new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,null,null,false);
+            var event = new ApprovalReminder(91102,Kind.LEAVE,91005,"PENDING_FINAL",ApprovalReminder.Trigger.NUDGE);
+            new FeishuApprovalSender(db,client,origin,"tenant","app",false)
+                .send(event,node,"sample",List.of(91002L));
+            org.mockito.Mockito.verifyNoInteractions(client);
+            var live = new FeishuApprovalSender(db,client,origin,"tenant","app",true);
+            org.mockito.Mockito.when(client.send(org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.anyList(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyString()))
+                .thenThrow(new FeishuBotClient.Unconfirmed("timeout"))
+                .thenThrow(new IllegalStateException("rejected"));
+            live.send(event,node,"sample",List.of(91002L));
+            live.send(event,node,"sample",List.of(91002L));
+            assertEquals(List.of("MOCK","UNKNOWN","FAILED"),db.queryForList(
+                "SELECT status FROM approval_reminder_delivery WHERE company_id=91102 ORDER BY id",String.class));
+            assertEquals(3,db.queryForObject(
+                "SELECT COUNT(DISTINCT attempt) FROM approval_reminder_delivery WHERE company_id=91102",Integer.class));
         });
     }
 

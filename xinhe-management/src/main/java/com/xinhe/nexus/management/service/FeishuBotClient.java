@@ -20,7 +20,7 @@ class FeishuBotClient {
     private static final DefaultRedisScript<Long> DELETE_MATCH =
             new DefaultRedisScript<>(
                     "if redis.call('GET', KEYS[1])==ARGV[1] then return redis.call('DEL', KEYS[1])"
-                        + " end return 0",
+                            + " end return 0",
                     Long.class);
     private final HttpClient http =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
@@ -65,6 +65,12 @@ class FeishuBotClient {
 
     private record Reply(int status, JsonNode body, String trace) {}
 
+    static class Unconfirmed extends IllegalStateException {
+        Unconfirmed(String reason) {
+            super(reason);
+        }
+    }
+
     private Reply post(URI uri, Object body, String token) {
         var request =
                 HttpRequest.newBuilder(uri)
@@ -80,9 +86,9 @@ class FeishuBotClient {
                     res.headers().firstValue("X-Tt-Logid").orElse(""));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("飞书请求被中断");
+            throw new Unconfirmed("飞书请求被中断");
         } catch (java.io.IOException | tools.jackson.core.JacksonException e) {
-            throw new IllegalStateException("飞书连接失败或响应无效");
+            throw new Unconfirmed("飞书连接失败或响应无效");
         }
     }
 
@@ -154,7 +160,15 @@ class FeishuBotClient {
         throw new IllegalStateException("取得飞书凭证超时");
     }
 
-    void send(String ref, String idType, List<String> ids, Object card, String uuid) {
+    private String sendToken() {
+        try {
+            return token();
+        } catch (Unconfirmed failure) {
+            throw new IllegalStateException("飞书凭证请求失败", failure);
+        }
+    }
+
+    Set<String> send(String ref, String idType, List<String> ids, Object card, String uuid) {
         boolean batch = ids.size() > 1;
         String path =
                 batch
@@ -172,15 +186,17 @@ class FeishuBotClient {
                                 json.writeValueAsString(card),
                                 "uuid",
                                 uuid);
-        String token = token();
+        String token = sendToken();
         var reply = post(apiOrigin.resolve(path), body, token);
         // Retry only when Feishu explicitly rejected the credential before accepting the message.
         if (reply.body() != null
                 && Set.of(99991663, 99991668, 99991671)
                         .contains(reply.body().path("code").asInt(-1))) {
             redis.execute(DELETE_MATCH, List.of(cache), token);
-            reply = post(apiOrigin.resolve(path), body, token());
+            reply = post(apiOrigin.resolve(path), body, sendToken());
         }
+        if (reply.status() >= 500 || reply.body() == null || !reply.body().has("code"))
+            throw new Unconfirmed("飞书发送结果未知 log_id=" + reply.trace());
         check(reply);
         var data = reply.body().path("data");
         var invalid = data.path("invalid_" + idType + "s");
@@ -196,5 +212,8 @@ class FeishuBotClient {
                 ids.size(),
                 data.path("message_id").asString(""),
                 reply.trace());
+        Set<String> rejected = new HashSet<>();
+        for (var item : invalid) rejected.add(item.asString());
+        return rejected;
     }
 }
