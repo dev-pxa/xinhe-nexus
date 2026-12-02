@@ -6,6 +6,7 @@ import com.xinhe.nexus.management.auth.ManagementUser;
 import com.xinhe.nexus.management.service.CrmService;
 import com.xinhe.nexus.management.service.CrmService.CustomerInput;
 import com.xinhe.nexus.management.service.CrmService.CategoryInput;
+import com.xinhe.nexus.management.service.CrmService.DailyPlanItemInput;
 import com.xinhe.nexus.management.service.CrmService.FollowupInput;
 import com.xinhe.nexus.management.service.CrmService.PlanInput;
 import java.util.List;
@@ -44,14 +45,50 @@ public class CrmController {
     @GetMapping("/daily-plans/{id}") public ApiResponse<Map<String,Object>> plan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id){return ApiResponse.success(service.plan(u,id));}
     @PutMapping("/daily-plans/{id}") public ApiResponse<Void> updatePlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id,@RequestBody PlanInput body){service.updatePlan(u,id,body);return ApiResponse.success(null);}
     @DeleteMapping("/daily-plans/{id}") public ApiResponse<Void> deletePlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id){service.deletePlan(u,id);return ApiResponse.success(null);}
-    @PutMapping("/daily-plan-items/{id}/completion") public ApiResponse<Void> complete(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id,@RequestBody Completion body){service.completeItem(u,id,body.completed());return ApiResponse.success(null);}
+    @GetMapping("/{period:daily|weekly}-plan-items")
+    public ApiResponse<Map<String, Object>> planItems(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @PathVariable String period, @RequestParam int year, @RequestParam int month, @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int pageSize, @RequestParam(required = false) Long ownerUserId) {
+        return ApiResponse.success(service.planItems(planPeriod(period), user, year, month, page, pageSize, ownerUserId));
+    }
+    @GetMapping("/{period:daily|weekly}-plan-items/assignment-options")
+    public ApiResponse<Map<String, Object>> planAssignmentOptions(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user) {
+        return ApiResponse.success(service.dailyPlanAssignmentOptions(user));
+    }
+    @GetMapping("/{period:daily|weekly}-plan-items/{id}")
+    public ApiResponse<Map<String, Object>> planItem(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @PathVariable String period, @PathVariable long id) {
+        return ApiResponse.success(service.planItem(planPeriod(period), user, id));
+    }
+    @PostMapping("/{period:daily|weekly}-plan-items")
+    public ApiResponse<Map<String, Object>> addPlanItem(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @PathVariable String period, @RequestBody DailyPlanItemInput body) {
+        return ApiResponse.success(service.addPlanItem(planPeriod(period), user, body));
+    }
+    @PutMapping("/{period:daily|weekly}-plan-items/{id}")
+    public ApiResponse<Void> changePlanItem(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @PathVariable String period, @PathVariable long id, @RequestBody DailyPlanItemInput body) {
+        service.updatePlanItem(planPeriod(period), user, id, body);
+        return ApiResponse.success(null);
+    }
+    @DeleteMapping("/{period:daily|weekly}-plan-items/{id}")
+    public ApiResponse<Void> removePlanItem(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @PathVariable String period, @PathVariable long id, @RequestParam int version) {
+        service.deletePlanItem(planPeriod(period), user, id, version);
+        return ApiResponse.success(null);
+    }
+    @PutMapping("/{period:daily|weekly}-plan-items/{id}/completion") public ApiResponse<Void> complete(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable String period, @PathVariable long id,@RequestBody Completion body){service.completePlanItem(planPeriod(period),u,id,body.completed());return ApiResponse.success(null);}
+    private static CrmService.PlanPeriod planPeriod(String period) {
+        return CrmService.PlanPeriod.valueOf(period.toUpperCase(java.util.Locale.ROOT));
+    }
+
     @GetMapping("/weekly-plans") public ApiResponse<Map<String,Object>> weeklyPlans(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@RequestParam int year,@RequestParam int month,@RequestParam(defaultValue="1") int page,@RequestParam(defaultValue="20") int pageSize,@RequestParam(required=false) Long ownerUserId){return ApiResponse.success(service.weeklyPlans(u,year,month,page,pageSize,ownerUserId));}
     @GetMapping("/weekly-plans/draft") public ApiResponse<List<Map<String,Object>>> weeklyPlanDraft(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u){return ApiResponse.success(service.weeklyPlanDraftItems(u));}
     @PostMapping("/weekly-plans") public ApiResponse<Map<String,Object>> createWeeklyPlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@RequestBody PlanInput body){return ApiResponse.success(Map.of("id",service.createWeeklyPlan(u,body)));}
     @GetMapping("/weekly-plans/{id}") public ApiResponse<Map<String,Object>> weeklyPlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id){return ApiResponse.success(service.weeklyPlan(u,id));}
     @PutMapping("/weekly-plans/{id}") public ApiResponse<Void> updateWeeklyPlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id,@RequestBody PlanInput body){service.updateWeeklyPlan(u,id,body);return ApiResponse.success(null);}
     @DeleteMapping("/weekly-plans/{id}") public ApiResponse<Void> deleteWeeklyPlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id){service.deleteWeeklyPlan(u,id);return ApiResponse.success(null);}
-    @PutMapping("/weekly-plan-items/{id}/completion") public ApiResponse<Void> completeWeeklyItem(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id,@RequestBody Completion body){service.completeWeeklyItem(u,id,body.completed());return ApiResponse.success(null);}
     public record Completion(boolean completed){}
     public record Favorite(boolean favorite){}
 }

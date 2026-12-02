@@ -2,6 +2,7 @@ package com.xinhe.nexus.management.service;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -86,6 +87,37 @@ class AttendanceLeaveMySqlTest {
                 INSERT INTO oa_attendance_user_holiday(rule_year_id,company_id,revision,user_id,holiday_date,created_by)
                 VALUES (8400,?,1,?,?,8403)
                 """, COMPANY, EMPLOYEE.id(), START.plusDays(1));
+    }
+
+    @Test
+    void skipsUnconfiguredDepartmentApprovalAndNotifiesFinalReviewer() {
+        var events = new java.util.ArrayList<Object>();
+        var notifyingLeave = new AttendanceLeaveService(db, attendance, events::add);
+        transaction.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            db.update("UPDATE sys_org_unit SET manager_user_id=NULL WHERE id=8400");
+            var day = LocalDate.of(2025, 7, 14);
+            var preview = notifyingLeave.preview(EMPLOYEE, day, day);
+            assertEquals("未配置", preview.managerName());
+            assertEquals(ADMIN.name(), preview.finalReviewerName());
+
+            long id = notifyingLeave.create(EMPLOYEE, input("PERSONAL", day, day), null);
+            var submitted = notifyingLeave.detail(EMPLOYEE, id);
+            assertNull(submitted.get("managerId"));
+            assertEquals("未配置", submitted.get("managerName"));
+            assertEquals("测试部门", submitted.get("departmentName"));
+            assertEquals("PENDING_FINAL", submitted.get("status"));
+            assertEquals(true, notifyingLeave.detail(ADMIN, id).get("canReview"));
+            assertEquals(List.of(new ApprovalReminder(COMPANY, ApprovalCenterService.Kind.LEAVE, id,
+                    "PENDING_FINAL", ApprovalReminder.Trigger.AUTOMATIC)), events);
+            assertThrows(ManagementException.class, () -> notifyingLeave.detail(MANAGER, id));
+
+            notifyingLeave.review(ADMIN, id, new AttendanceLeaveService.Decision(true, "终审通过"));
+            var reviewed = notifyingLeave.detail(EMPLOYEE, id);
+            assertEquals("APPROVED", reviewed.get("status"));
+            assertNull(reviewed.get("managerActedAt"));
+            assertNotNull(reviewed.get("finalActedAt"));
+        });
     }
 
     @Test

@@ -1,16 +1,23 @@
 package com.xinhe.nexus.management.service;
 
 import com.xinhe.nexus.management.auth.ManagementUser;
+import java.time.Clock;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.YearMonth;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import java.sql.Statement;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
@@ -28,9 +35,85 @@ import java.util.UUID;
 @Service
 public class CrmService {
     private static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Shanghai");
+    private static final Set<String> DAILY_PLAN_PRIORITIES = Set.of("CRITICAL", "IMPORTANT", "URGENT", "ROUTINE");
+    private static final String PLAN_ITEM_NAME = "COALESCE(i.plan_name, NULLIF(LEFT(TRIM(i.content_text), 120), ''), '未命名计划项')";
+    private static final String PLAN_ITEM_SOURCE = """
+            FROM $item i JOIN $plan source
+              ON source.company_id=i.company_id AND source.id=i.$parent AND source.deleted_at IS NULL
+            """;
+    private static final String PLAN_ITEM_ASSOCIATIONS = """
+            LEFT JOIN sys_user owner ON owner.id=source.owner_user_id
+            LEFT JOIN sys_user assignee ON assignee.id=i.assignee_user_id
+            LEFT JOIN sys_user collaborator ON collaborator.id=i.collaborator_user_id
+            LEFT JOIN crm_customer c ON c.id=i.customer_id AND c.company_id=i.company_id AND c.deleted_at IS NULL
+            """;
+    private static final String PLAN_ITEM_OWNERS = """
+            source.owner_user_id AS ownerId, i.assignee_user_id AS assigneeUserId,
+            COALESCE(assignee.display_name, owner.display_name) AS ownerName,
+            CASE WHEN i.assignee_user_id IS NOT NULL THEN owner.display_name END AS assignerName,
+            """;
+    private static final String PLAN_ITEM_CARRYOVER_POLICY =
+            " CROSS JOIN crm_daily_plan_carryover_policy policy ";
+    // 启用前只接上最近一个实际录入过计划项的日期，之后未完成计划继续参与顺延。
+    private static final String PLAN_ITEM_DISPLAY_DATE = """
+            CASE WHEN source.$date < ?
+                AND (i.is_completed=0 OR (i.completed_at >= ? AND i.completed_at < ?))
+                AND (source.$date >= policy.start_date OR source.$date = (
+                    SELECT MAX(previous.$date) FROM $plan previous
+                    WHERE previous.company_id=source.company_id AND previous.owner_user_id=source.owner_user_id
+                        AND previous.$date < policy.start_date AND previous.deleted_at IS NULL
+                        AND EXISTS (SELECT 1 FROM $item entry
+                            WHERE entry.company_id=previous.company_id AND entry.$parent=previous.id)))
+                THEN ? ELSE source.$date END
+            """;
     private final JdbcTemplate db;
     private final Path uploadRoot;
-    public CrmService(JdbcTemplate db,@Value("${xinhe.crm.upload-dir:/data/uploads/crm}") String uploadDir) { this.db = db;this.uploadRoot=Path.of(uploadDir).toAbsolutePath().normalize(); }
+    private final Clock clock;
+
+    @Autowired
+    public CrmService(JdbcTemplate db, @Value("${xinhe.crm.upload-dir:/data/uploads/crm}") String uploadDir) {
+        this(db, uploadDir, Clock.system(BUSINESS_ZONE));
+    }
+
+    CrmService(JdbcTemplate db, String uploadDir, Clock clock) {
+        this.db = db;
+        this.uploadRoot = Path.of(uploadDir).toAbsolutePath().normalize();
+        this.clock = clock.withZone(BUSINESS_ZONE);
+    }
+
+    public enum PlanPeriod {
+        DAILY("crm_daily_plan", "daily_plan_id", "plan_date", 1),
+        WEEKLY("crm_weekly_plan", "weekly_plan_id", "week_start", 2);
+
+        private final String table;
+        private final String parentColumn;
+        private final String dateColumn;
+        private final int policyId;
+
+        PlanPeriod(String table, String parentColumn, String dateColumn, int policyId) {
+            this.table = table;
+            this.parentColumn = parentColumn;
+            this.dateColumn = dateColumn;
+            this.policyId = policyId;
+        }
+
+        private String sql(String template) {
+            return template.replace("$item", table + "_item").replace("$plan", table)
+                    .replace("$parent", parentColumn).replace("$date", dateColumn);
+        }
+
+        private LocalDate start(LocalDate date) {
+            return this == WEEKLY ? date.with(DayOfWeek.MONDAY) : date;
+        }
+
+        private LocalDate endExclusive(LocalDate start) {
+            return this == WEEKLY ? start.plusWeeks(1) : start.plusDays(1);
+        }
+    }
+
+    private static List<Object> planItemDisplayDateArgs(PlanPeriod period, LocalDate start) {
+        return List.of(start, start.atStartOfDay(), period.endExclusive(start).atStartOfDay(), start);
+    }
 
     public List<Map<String,Object>> customers(ManagementUser u, String keyword, String phone, Long ownerUserId, Long categoryId, Boolean favorite) {
         access(u, "crm:customer:view");
@@ -167,7 +250,7 @@ public class CrmService {
             COUNT(DISTINCT i.customer_id) associatedCustomerCount,p.version
           FROM crm_daily_plan p LEFT JOIN sys_user u ON u.id=p.owner_user_id
           LEFT JOIN sys_user_company uc ON uc.user_id=p.owner_user_id AND uc.company_id=p.company_id
-          LEFT JOIN crm_daily_plan_item i ON i.company_id=p.company_id AND i.deleted_at IS NULL AND
+          LEFT JOIN crm_daily_plan_item i ON i.company_id=p.company_id AND i.deleted_at IS NULL AND i.assignee_user_id IS NULL AND
             (i.daily_plan_id=p.id OR (i.collaborator_user_id=p.owner_user_id AND EXISTS(
               SELECT 1 FROM crm_daily_plan source WHERE source.company_id=p.company_id AND source.id=i.daily_plan_id
                 AND source.plan_date=p.plan_date AND source.owner_user_id<>p.owner_user_id AND source.deleted_at IS NULL)))
@@ -183,13 +266,385 @@ public class CrmService {
         Map<String,Object> head=db.queryForMap("SELECT p.id,DATE_FORMAT(p.plan_date,'%Y-%m-%d') planDate,p.owner_user_id ownerUserId,usr.display_name ownerName,CASE WHEN usr.status <> 'ENABLED' OR usr.deleted_at IS NOT NULL OR uc.status <> 'ENABLED' OR uc.deleted_at IS NOT NULL THEN 'DEPARTED' ELSE 'ACTIVE' END ownerStatus,p.version FROM crm_daily_plan p LEFT JOIN sys_user usr ON usr.id=p.owner_user_id LEFT JOIN sys_user_company uc ON uc.user_id=p.owner_user_id AND uc.company_id=p.company_id WHERE p.company_id=? AND p.id=? AND p.deleted_at IS NULL",u.companyId(),id);
         long ownerId=((Number)head.get("ownerUserId")).longValue();
         String planDate=(String)head.get("planDate");
-        List<Map<String,Object>> items=db.queryForList("SELECT i.id,i.content_html contentHtml,i.content_text contentText,i.customer_id customerId,i.collaborator_user_id collaboratorUserId,collab.display_name collaboratorName,source_owner.display_name sourceOwnerName,i.remark,i.is_completed isCompleted,i.version,i.sort_order sortOrder,CASE WHEN source.owner_user_id=? AND i.daily_plan_id=? THEN TRUE ELSE FALSE END editable FROM crm_daily_plan_item i JOIN crm_daily_plan source ON source.id=i.daily_plan_id AND source.company_id=i.company_id AND source.deleted_at IS NULL LEFT JOIN sys_user collab ON collab.id=i.collaborator_user_id LEFT JOIN sys_user source_owner ON source_owner.id=source.owner_user_id WHERE i.company_id=? AND i.deleted_at IS NULL AND (i.daily_plan_id=? OR (i.collaborator_user_id=? AND source.plan_date=? AND source.owner_user_id<>?)) ORDER BY CASE WHEN i.daily_plan_id=? THEN 0 ELSE 1 END,i.sort_order,i.id",u.id(),id,u.companyId(),id,ownerId,planDate,ownerId,id);
+        List<Map<String,Object>> items=db.queryForList("SELECT i.id,i.content_html contentHtml,i.content_text contentText,i.customer_id customerId,i.collaborator_user_id collaboratorUserId,collab.display_name collaboratorName,source_owner.display_name sourceOwnerName,i.remark,i.is_completed isCompleted,i.version,i.sort_order sortOrder,CASE WHEN source.owner_user_id=? AND i.daily_plan_id=? THEN TRUE ELSE FALSE END editable FROM crm_daily_plan_item i JOIN crm_daily_plan source ON source.id=i.daily_plan_id AND source.company_id=i.company_id AND source.deleted_at IS NULL LEFT JOIN sys_user collab ON collab.id=i.collaborator_user_id LEFT JOIN sys_user source_owner ON source_owner.id=source.owner_user_id WHERE i.company_id=? AND i.deleted_at IS NULL AND i.assignee_user_id IS NULL AND (i.daily_plan_id=? OR (i.collaborator_user_id=? AND source.plan_date=? AND source.owner_user_id<>?)) ORDER BY CASE WHEN i.daily_plan_id=? THEN 0 ELSE 1 END,i.sort_order,i.id",u.id(),id,u.companyId(),id,ownerId,planDate,ownerId,id);
         head.put("items",items);return head;
     }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> dailyPlanItems(ManagementUser user, int year, int month, int page, int pageSize, Long ownerId) {
+        return planItems(PlanPeriod.DAILY, user, year, month, page, pageSize, ownerId);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> planItems(PlanPeriod frequency, ManagementUser user, int year, int month, int page, int pageSize, Long ownerId) {
+        access(user, "crm:plan:view");
+        if (year < 1 || year > 9999 || month < 1 || month > 12) {
+            throw new ManagementException(HttpStatus.BAD_REQUEST, "请选择有效的计划月份");
+        }
+        LocalDate today = LocalDate.now(clock);
+        LocalDate currentStart = frequency.start(today);
+        YearMonth monthFilter = YearMonth.of(year, month);
+        LocalDate firstStart = frequency.start(monthFilter.atDay(1));
+        LocalDate lastDay = monthFilter.atEndOfMonth();
+        boolean currentMonth = monthFilter.equals(YearMonth.from(today));
+        int limit = Math.clamp(pageSize, 1, 100);
+        boolean ownFilter = ownerId != null && ownerId == user.id();
+        String ownerFilter = ownerId == null ? "" : ownFilter
+                ? " AND (source.owner_user_id=? OR i.assignee_user_id=?)"
+                : " AND COALESCE(i.assignee_user_id,source.owner_user_id)=?";
+        String displayDate = currentMonth ? PLAN_ITEM_DISPLAY_DATE : "source.$date";
+        String sourceDateFilter = currentMonth
+                ? " AND source.$date <= ? AND (source.$date >= ? OR i.is_completed=0 OR i.completed_at >= ?)"
+                : " AND source.$date BETWEEN ? AND ?";
+        String dataset = "WITH plan_items AS (SELECT i.id, " + PLAN_ITEM_NAME + """
+                 AS name, i.priority, i.is_completed AS completed,
+                """ + PLAN_ITEM_OWNERS + """
+                 i.customer_id AS customerId,
+                 collaborator.display_name AS collaboratorName,
+                 source.$date AS source_date, source.id AS source_id, i.sort_order,
+                """ + dailyItemCustomerName(user) + " AS customerName, " + displayDate + " AS display_date "
+                + PLAN_ITEM_SOURCE + (currentMonth ? PLAN_ITEM_CARRYOVER_POLICY : "") + PLAN_ITEM_ASSOCIATIONS
+                + " WHERE i.company_id=? AND i.deleted_at IS NULL "
+                + (currentMonth ? " AND policy.id=" + frequency.policyId : "")
+                + sourceDateFilter + " AND " + planItemScope(user) + ownerFilter + ") ";
+        dataset = frequency.sql(dataset);
+        var args = new java.util.ArrayList<Object>();
+        if (currentMonth) args.addAll(planItemDisplayDateArgs(frequency, currentStart));
+        args.add(user.companyId());
+        if (!currentMonth) args.add(firstStart);
+        args.add(lastDay);
+        if (currentMonth) {
+            args.add(firstStart);
+            args.add(currentStart.atStartOfDay());
+        }
+        if (ownerId != null) args.add(ownerId);
+        if (ownFilter) args.add(ownerId);
+        args.add(firstStart);
+        args.add(lastDay);
+        String fromPeriod = " FROM plan_items WHERE display_date BETWEEN ? AND ?";
+        Long total = db.queryForObject(dataset + "SELECT COUNT(*)" + fromPeriod, Long.class, args.toArray());
+        args.add(limit);
+        args.add((Math.max(page, 1) - 1L) * limit);
+        var rows = db.queryForList(dataset + """
+                SELECT id, name, priority, completed, ownerId, assigneeUserId, ownerName, assignerName,
+                    customerId, collaboratorName, customerName,
+                    DATE_FORMAT(source_date,'%Y-%m-%d') AS planDate,
+                    DATE_FORMAT(source_date,'%Y-%m-%d') AS sourceDate,
+                    DATE_FORMAT(display_date,'%Y-%m-%d') AS displayDate,
+                    COUNT(*) OVER (PARTITION BY display_date) AS dayTotal,
+                    SUM(completed) OVER (PARTITION BY display_date) AS dayCompleted
+                """ + fromPeriod + """
+                 ORDER BY display_date DESC, completed,
+                          CASE priority WHEN 'CRITICAL' THEN 1 WHEN 'IMPORTANT' THEN 2
+                              WHEN 'URGENT' THEN 3 WHEN 'ROUTINE' THEN 4 ELSE 5 END,
+                          source_id, sort_order, id LIMIT ? OFFSET ?
+                """, args.toArray());
+        rows.forEach(item -> setPlanItemActions(user, item, currentStart));
+        return Map.of("items", rows, "total", total);
+    }
+
+    public Map<String, Object> dailyPlanItem(ManagementUser user, long itemId) {
+        return planItem(PlanPeriod.DAILY, user, itemId);
+    }
+
+    public Map<String, Object> planItem(PlanPeriod frequency, ManagementUser user, long itemId) {
+        access(user, "crm:plan:view");
+        LocalDate currentStart = frequency.start(LocalDate.now(clock));
+        var args = new java.util.ArrayList<>(planItemDisplayDateArgs(frequency, currentStart));
+        args.add(user.companyId());
+        args.add(itemId);
+        var rows = db.queryForList(frequency.sql("SELECT i.id, " + PLAN_ITEM_NAME + """
+                 AS name, i.priority, i.content_html AS contentHtml, i.remark, i.version,
+                 i.is_completed AS completed, i.customer_id AS customerId,
+                 i.collaborator_user_id AS collaboratorUserId, collaborator.display_name AS collaboratorName,
+                """ + PLAN_ITEM_OWNERS + """
+                 DATE_FORMAT(source.$date,'%Y-%m-%d') AS planDate,
+                 DATE_FORMAT(source.$date,'%Y-%m-%d') AS sourceDate,
+                 DATE_FORMAT(
+                """ + PLAN_ITEM_DISPLAY_DATE + ", '%Y-%m-%d') AS displayDate, "
+                + dailyItemCustomerName(user) + " AS customerName "
+                + PLAN_ITEM_SOURCE + PLAN_ITEM_CARRYOVER_POLICY + PLAN_ITEM_ASSOCIATIONS
+                + " WHERE policy.id=" + frequency.policyId + " AND i.company_id=? AND i.id=? AND i.deleted_at IS NULL AND "
+                + planItemScope(user)), args.toArray());
+        if (rows.isEmpty()) throw dailyItemMissing();
+        var item = rows.getFirst();
+        boolean ownedAndCurrent = setPlanItemActions(user, item, currentStart);
+        item.put("canDelete", ownedAndCurrent && hasAccess(user, "crm:plan:delete"));
+        return item;
+    }
+
+    private String dailyItemCustomerName(ManagementUser user) {
+        return hasAccess(user, "crm:customer:view")
+                ? "CASE WHEN " + customerScope(user) + " THEN c.customer_name END" : "NULL";
+    }
+
+    public Map<String, Object> dailyPlanAssignmentOptions(ManagementUser user) {
+        access(user, "crm:plan:view");
+        boolean manages = Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM sys_org_unit managed
+                    WHERE managed.company_id=? AND managed.status='ENABLED' AND managed.deleted_at IS NULL AND
+                """ + managesDailyPlanOrg(user) + ")", Boolean.class, user.companyId()));
+        return Map.of("canAssign", manages, "employees", manages ? dailyPlanAssignees(user, null) : List.of());
+    }
+
+    private String managesDailyPlanOrg(ManagementUser user) {
+        return """
+                (managed.manager_user_id=%1$d OR EXISTS (
+                    SELECT 1 FROM sys_user_position manager
+                    JOIN sys_position manager_position
+                      ON manager_position.company_id=manager.company_id AND manager_position.id=manager.position_id
+                    WHERE manager.company_id=managed.company_id AND manager.user_id=%1$d
+                      AND manager.position_id=managed.manager_position_id
+                      AND manager.status='ENABLED' AND manager.deleted_at IS NULL
+                      AND manager_position.status='ENABLED' AND manager_position.deleted_at IS NULL))
+                """.formatted(user.id());
+    }
+
+    private List<Map<String, Object>> dailyPlanAssignees(ManagementUser user, Long assigneeId) {
+        var args = new java.util.ArrayList<Object>(List.of(user.companyId(), user.id()));
+        if (assigneeId != null) args.add(assigneeId);
+        return db.queryForList("""
+                SELECT DISTINCT employee.id, employee.display_name AS name
+                FROM sys_user_company member
+                JOIN sys_user employee ON employee.id=member.user_id
+                JOIN sys_user_position staff ON staff.company_id=member.company_id AND staff.user_id=employee.id
+                JOIN sys_position staff_position ON staff_position.company_id=staff.company_id AND staff_position.id=staff.position_id
+                JOIN sys_org_unit org ON org.company_id=staff_position.company_id AND org.id=staff_position.org_unit_id
+                JOIN sys_org_unit managed ON managed.company_id=org.company_id
+                    AND org.org_path LIKE CONCAT(managed.org_path, '%')
+                WHERE member.company_id=? AND employee.id<>?
+                  AND member.status='ENABLED' AND member.deleted_at IS NULL
+                  AND employee.status='ENABLED' AND employee.deleted_at IS NULL
+                  AND staff.status='ENABLED' AND staff.deleted_at IS NULL
+                  AND staff_position.status='ENABLED' AND staff_position.deleted_at IS NULL
+                  AND org.status='ENABLED' AND org.deleted_at IS NULL
+                  AND managed.status='ENABLED' AND managed.deleted_at IS NULL
+                  AND (member.is_company_admin=1 OR EXISTS (
+                    SELECT 1 FROM sys_permission permission
+                    WHERE permission.permission_code IN ('crm:plan:view','*')
+                      AND permission.status='ENABLED' AND permission.deleted_at IS NULL
+                      AND (EXISTS (
+                        SELECT 1 FROM sys_user_position permitted
+                        JOIN sys_position_permission pp ON pp.company_id=permitted.company_id AND pp.position_id=permitted.position_id
+                        WHERE permitted.company_id=member.company_id AND permitted.user_id=employee.id
+                          AND permitted.status='ENABLED' AND permitted.deleted_at IS NULL AND pp.permission_id=permission.id)
+                      OR EXISTS (
+                        SELECT 1 FROM sys_user_permission direct
+                        WHERE direct.company_id=member.company_id AND direct.user_id=employee.id
+                          AND direct.permission_id=permission.id))))
+                  AND
+                """ + managesDailyPlanOrg(user) + (assigneeId == null ? "" : " AND employee.id=?")
+                + " ORDER BY employee.display_name,employee.id", args.toArray());
+    }
+
+    private boolean setPlanItemActions(ManagementUser user, Map<String, Object> item, LocalDate currentStart) {
+        boolean ownsItem = ((Number) item.get("ownerId")).longValue() == user.id();
+        boolean ownedAndCurrent = ownsItem && !LocalDate.parse((String) item.get("displayDate")).isBefore(currentStart);
+        Number assignee = (Number) item.get("assigneeUserId");
+        item.put("canEdit", ownedAndCurrent && hasAccess(user, "crm:plan:edit"));
+        item.put("canComplete", assignee != null
+                ? ownsItem || assignee.longValue() == user.id()
+                : ownedAndCurrent && hasAccess(user, "crm:plan:complete"));
+        return ownedAndCurrent;
+    }
+
+    @Transactional
+    public Map<String, Object> addDailyPlanItem(ManagementUser user, DailyPlanItemInput input) {
+        return addPlanItem(PlanPeriod.DAILY, user, input);
+    }
+
+    @Transactional
+    public Map<String, Object> addPlanItem(PlanPeriod frequency, ManagementUser user, DailyPlanItemInput input) {
+        access(user, "crm:plan:create");
+        var values = dailyItemValues(user, input, null);
+        LocalDate date = frequency.start(LocalDate.now(clock));
+        long planId = ensurePlanItemHeader(frequency, user, user.id(), date);
+        int order = db.query(frequency.sql("""
+                SELECT sort_order
+                FROM $item WHERE company_id=? AND $parent=? AND deleted_at IS NULL
+                ORDER BY sort_order DESC, id DESC LIMIT 1 FOR UPDATE
+                """), rs -> rs.next() ? rs.getInt(1) + 1 : 0, user.companyId(), planId);
+        long id = insert(frequency.sql("""
+                INSERT INTO $item(company_id,$parent,plan_name,priority,content_html,content_text,
+                    customer_id,collaborator_user_id,assignee_user_id,remark,sort_order,created_by)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """), user.companyId(), planId, values.name(), values.priority(), values.html(), values.text(),
+                values.customerId(), values.collaboratorId(), values.assigneeId(), values.remark(), order, user.id());
+        if (values.collaboratorId() != null) ensurePlanItemHeader(frequency, user, values.collaboratorId(), date);
+        touchPlanItemHeader(frequency, user, planId);
+        return Map.of("id", id, "planDate", date.toString());
+    }
+
+    @Transactional
+    public void updateDailyPlanItem(ManagementUser user, long id, DailyPlanItemInput input) {
+        updatePlanItem(PlanPeriod.DAILY, user, id, input);
+    }
+
+    @Transactional
+    public void updatePlanItem(PlanPeriod frequency, ManagementUser user, long id, DailyPlanItemInput input) {
+        access(user, "crm:plan:edit");
+        var item = lockEditablePlanItem(frequency, user, id);
+        var values = dailyItemValues(user, input, item);
+        long planId = ((Number) item.get("planId")).longValue();
+        int updated = db.update(frequency.sql("""
+                UPDATE $item SET plan_name=?,priority=?,content_html=?,content_text=?,
+                    customer_id=?,collaborator_user_id=?,assignee_user_id=?,remark=?,version=version+1
+                WHERE company_id=? AND id=? AND version=? AND deleted_at IS NULL
+                """), values.name(), values.priority(), values.html(), values.text(), values.customerId(),
+                values.collaboratorId(), values.assigneeId(), values.remark(), user.companyId(), id, input.version());
+        if (updated != 1) throw dailyItemConflict();
+        if (values.collaboratorId() != null && !Objects.equals(values.collaboratorId(), item.get("collaboratorId"))) {
+            ensurePlanItemHeader(frequency, user, values.collaboratorId(), (LocalDate) item.get("planDate"));
+        }
+        touchPlanItemHeader(frequency, user, planId);
+    }
+
+    @Transactional
+    public void deleteDailyPlanItem(ManagementUser user, long id, int version) {
+        deletePlanItem(PlanPeriod.DAILY, user, id, version);
+    }
+
+    @Transactional
+    public void deletePlanItem(PlanPeriod frequency, ManagementUser user, long id, int version) {
+        access(user, "crm:plan:delete");
+        var item = lockEditablePlanItem(frequency, user, id);
+        if (db.update(frequency.sql("""
+                UPDATE $item SET deleted_at=NOW(),version=version+1
+                WHERE company_id=? AND id=? AND version=? AND deleted_at IS NULL
+                """), user.companyId(), id, version) != 1) throw dailyItemConflict();
+        touchPlanItemHeader(frequency, user, ((Number) item.get("planId")).longValue());
+    }
+
+    private String planItemScope(ManagementUser user) {
+        return """
+                (i.assignee_user_id=%d OR EXISTS (SELECT 1 FROM $plan p
+                  WHERE p.company_id=source.company_id AND p.$date=source.$date AND p.deleted_at IS NULL
+                    AND (p.id=source.id OR p.owner_user_id=i.collaborator_user_id) AND
+                """.formatted(user.id()) + planScope(user) + "))";
+    }
+
+    private long ensurePlanItemHeader(PlanPeriod frequency, ManagementUser user, long ownerId, LocalDate date) {
+        db.update(frequency.sql("""
+                INSERT INTO $plan(company_id,owner_user_id,owner_org_id,$date,created_by,updated_by)
+                VALUES(?,?,(SELECT p.org_unit_id FROM sys_user_position up JOIN sys_position p ON p.id=up.position_id
+                    WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL
+                    ORDER BY up.id LIMIT 1),?,?,?)
+                ON DUPLICATE KEY UPDATE id=$plan.id
+                """), user.companyId(), ownerId, user.companyId(), ownerId, date, user.id(), user.id());
+        Long id = db.query(frequency.sql("""
+                SELECT id FROM $plan WHERE company_id=? AND owner_user_id=? AND $date=?
+                    AND deleted_at IS NULL FOR UPDATE
+                """), rs -> rs.next() ? rs.getLong(1) : null, user.companyId(), ownerId, date);
+        if (id == null) throw new ManagementException(HttpStatus.CONFLICT, "当前周期的计划已删除");
+        return id;
+    }
+
+    private Map<String, Object> lockEditablePlanItem(PlanPeriod frequency, ManagementUser user, long id) {
+        var item = lockPlanItem(frequency, user, id);
+        requireEditablePlanItem(frequency, user, item);
+        return item;
+    }
+
+    private Map<String, Object> lockPlanItem(PlanPeriod frequency, ManagementUser user, long id) {
+        LocalDate currentStart = frequency.start(LocalDate.now(clock));
+        var args = new java.util.ArrayList<>(planItemDisplayDateArgs(frequency, currentStart));
+        args.add(user.companyId());
+        args.add(id);
+        String sql = """
+                SELECT source.id AS planId, source.owner_user_id AS ownerId, source.$date AS planDate,
+                    i.customer_id AS customerId, i.collaborator_user_id AS collaboratorId, i.assignee_user_id AS assigneeId,
+                """ + PLAN_ITEM_DISPLAY_DATE + " AS displayDate "
+                + PLAN_ITEM_SOURCE + PLAN_ITEM_CARRYOVER_POLICY
+                + " WHERE policy.id=" + frequency.policyId + " AND i.company_id=? AND i.id=? AND i.deleted_at IS NULL AND "
+                + planItemScope(user) + " FOR UPDATE OF i, source";
+        var item = db.query(frequency.sql(sql), rs -> {
+            if (!rs.next()) return null;
+            var row = new java.util.HashMap<String, Object>();
+            row.put("planId", rs.getLong("planId"));
+            row.put("ownerId", rs.getLong("ownerId"));
+            row.put("planDate", rs.getObject("planDate", LocalDate.class));
+            row.put("displayDate", rs.getObject("displayDate", LocalDate.class));
+            row.put("customerId", rs.getObject("customerId", Long.class));
+            row.put("collaboratorId", rs.getObject("collaboratorId", Long.class));
+            row.put("assigneeId", rs.getObject("assigneeId", Long.class));
+            return row;
+        }, args.toArray());
+        if (item == null) throw dailyItemMissing();
+        return item;
+    }
+
+    private void requireEditablePlanItem(PlanPeriod frequency, ManagementUser user, Map<String, Object> item) {
+        if (((Long) item.get("ownerId")) != user.id()) {
+            throw new ManagementException(HttpStatus.FORBIDDEN,
+                    item.get("assigneeId") == null ? "仅计划归属人可以修改计划项" : "仅指派人可以修改计划项");
+        }
+        if (((LocalDate) item.get("displayDate")).isBefore(frequency.start(LocalDate.now(clock)))) {
+            throw new ManagementException(HttpStatus.CONFLICT, "历史计划项只能查看");
+        }
+    }
+
+    private DailyItemValues dailyItemValues(ManagementUser user, DailyPlanItemInput input, Map<String, Object> existing) {
+        String name = required(input.name(), "计划名称");
+        if (name.length() > 120) throw new ManagementException(HttpStatus.BAD_REQUEST, "计划名称不能超过120个字符");
+        String priority = trim(input.priority());
+        if (priority != null && !DAILY_PLAN_PRIORITIES.contains(priority)) {
+            throw new ManagementException(HttpStatus.BAD_REQUEST, "请选择有效的计划级别");
+        }
+        String remark = trim(input.remark());
+        if (remark != null && remark.length() > 1000) {
+            throw new ManagementException(HttpStatus.BAD_REQUEST, "备注不能超过1000个字符");
+        }
+        Long customer = input.customerId();
+        if (customer != null && (existing == null || !Objects.equals(customer, existing.get("customerId")))) {
+            ensureCustomerVisible(user, customer);
+            Long owner = db.queryForObject("SELECT owner_user_id FROM crm_customer WHERE company_id=? AND id=? AND deleted_at IS NULL",
+                    Long.class, user.companyId(), customer);
+            if (!Objects.equals(owner, user.id())) throw new ManagementException(HttpStatus.FORBIDDEN, "计划只能关联自己负责的客户");
+        }
+        Long collaborator = input.collaboratorUserId();
+        if (existing == null || !Objects.equals(collaborator, existing.get("collaboratorId"))) {
+            validatedPlanCollaborator(user, collaborator);
+        }
+        Long assignee = input.assigneeUserId();
+        if (Boolean.TRUE.equals(input.assignmentEnabled()) && assignee == null) {
+            throw new ManagementException(HttpStatus.BAD_REQUEST, "请选择被指派员工");
+        }
+        if (Boolean.FALSE.equals(input.assignmentEnabled())) assignee = null;
+        if (input.assignmentEnabled() == null && assignee == null && existing != null) {
+            assignee = (Long) existing.get("assigneeId");
+        }
+        if (assignee != null && (existing == null || !Objects.equals(assignee, existing.get("assigneeId")))) {
+            if (dailyPlanAssignees(user, assignee).isEmpty()) {
+                throw new ManagementException(HttpStatus.FORBIDDEN, "只能指派给所负责组织内具有计划查看权限的在职员工");
+            }
+        }
+        String html = input.contentHtml() == null ? "" : sanitize(input.contentHtml());
+        return new DailyItemValues(name, priority, html, html.replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim(),
+                customer, collaborator, assignee, remark);
+    }
+
+    private void touchPlanItemHeader(PlanPeriod frequency, ManagementUser user, long planId) {
+        db.update(frequency.sql("UPDATE $plan SET updated_by=?,version=version+1 WHERE company_id=? AND id=?"),
+                user.id(), user.companyId(), planId);
+    }
+
+    private ManagementException dailyItemMissing() {
+        return new ManagementException(HttpStatus.NOT_FOUND, "计划项不存在或无权查看");
+    }
+
+    private ManagementException dailyItemConflict() {
+        return new ManagementException(HttpStatus.CONFLICT, "计划项已更新，请返回详情刷新后再操作");
+    }
+
+    public record DailyPlanItemInput(String name, String priority, String contentHtml, Long customerId,
+                                     Long collaboratorUserId, String remark, Integer version, Long assigneeUserId,
+                                     Boolean assignmentEnabled) {}
+    private record DailyItemValues(String name, String priority, String html, String text, Long customerId,
+                                   Long collaboratorId, Long assigneeId, String remark) {}
     public List<Map<String,Object>> dailyPlanDraftItems(ManagementUser u) {
         // 先定位目标日期之前最近的一条每日计划，再只带出该计划的未完成项；中间空档或请假不会改变来源计划。
         access(u,"crm:plan:create"); LocalDate today=LocalDate.now(BUSINESS_ZONE);
-        return db.queryForList("SELECT i.content_html contentHtml,CASE WHEN c.id IS NOT NULL AND c.owner_user_id=? THEN i.customer_id ELSE NULL END customerId,i.collaborator_user_id collaboratorUserId,collab.display_name collaboratorName,i.remark FROM crm_daily_plan p JOIN crm_daily_plan_item i ON i.daily_plan_id=p.id AND i.company_id=p.company_id AND i.deleted_at IS NULL LEFT JOIN crm_customer c ON c.company_id=i.company_id AND c.id=i.customer_id AND c.deleted_at IS NULL LEFT JOIN sys_user collab ON collab.id=i.collaborator_user_id WHERE p.company_id=? AND p.owner_user_id=? AND p.plan_date=(SELECT previous.plan_date FROM crm_daily_plan previous WHERE previous.company_id=? AND previous.owner_user_id=? AND previous.plan_date<? AND previous.deleted_at IS NULL ORDER BY previous.plan_date DESC,previous.id DESC LIMIT 1) AND p.deleted_at IS NULL AND i.is_completed=0 ORDER BY i.sort_order,i.id",u.id(),u.companyId(),u.id(),u.companyId(),u.id(),today);
+        return db.queryForList("SELECT i.content_html contentHtml,CASE WHEN c.id IS NOT NULL AND c.owner_user_id=? THEN i.customer_id ELSE NULL END customerId,i.collaborator_user_id collaboratorUserId,collab.display_name collaboratorName,i.remark FROM crm_daily_plan p JOIN crm_daily_plan_item i ON i.daily_plan_id=p.id AND i.company_id=p.company_id AND i.deleted_at IS NULL AND i.assignee_user_id IS NULL LEFT JOIN crm_customer c ON c.company_id=i.company_id AND c.id=i.customer_id AND c.deleted_at IS NULL LEFT JOIN sys_user collab ON collab.id=i.collaborator_user_id WHERE p.company_id=? AND p.owner_user_id=? AND p.plan_date=(SELECT previous.plan_date FROM crm_daily_plan previous WHERE previous.company_id=? AND previous.owner_user_id=? AND previous.plan_date<? AND previous.deleted_at IS NULL ORDER BY previous.plan_date DESC,previous.id DESC LIMIT 1) AND p.deleted_at IS NULL AND i.is_completed=0 ORDER BY i.sort_order,i.id",u.id(),u.companyId(),u.id(),u.companyId(),u.id(),today);
     }
     @Transactional public long createPlan(ManagementUser u,PlanInput in) {
         access(u,"crm:plan:create"); LocalDate today=LocalDate.now(BUSINESS_ZONE);
@@ -201,8 +656,38 @@ public class CrmService {
         replaceItems(u,id,in.items()); return id;
     }
     @Transactional public void updatePlan(ManagementUser u,long id,PlanInput in) { access(u,"crm:plan:edit"); ensurePlanEditable(u,id); replaceItems(u,id,in.items()); }
-    @Transactional public void deletePlan(ManagementUser u,long id) { access(u,"crm:plan:delete"); ensurePlanEditable(u,id);Map<String,Object> plan=db.queryForMap("SELECT owner_user_id,plan_date FROM crm_daily_plan WHERE company_id=? AND id=?",u.companyId(),id);if(!db.queryForList("SELECT 1 FROM crm_daily_plan_item i JOIN crm_daily_plan source ON source.id=i.daily_plan_id AND source.company_id=i.company_id WHERE i.company_id=? AND i.collaborator_user_id=? AND i.deleted_at IS NULL AND source.plan_date=? AND source.owner_user_id<>? AND source.deleted_at IS NULL LIMIT 1",u.companyId(),plan.get("owner_user_id"),plan.get("plan_date"),plan.get("owner_user_id")).isEmpty())throw new ManagementException(HttpStatus.CONFLICT,"当日计划包含他人分配的协作项，不能删除");db.update("DELETE FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=?",u.companyId(),id); db.update("DELETE FROM crm_daily_plan WHERE company_id=? AND id=?",u.companyId(),id); }
-    @Transactional public void completeItem(ManagementUser u,long itemId,boolean complete) { access(u,"crm:plan:complete"); Long planId=db.queryForObject("SELECT daily_plan_id FROM crm_daily_plan_item WHERE company_id=? AND id=? AND deleted_at IS NULL",Long.class,u.companyId(),itemId); ensurePlanEditable(u,planId); db.update("UPDATE crm_daily_plan_item SET is_completed=?,completed_at=?,completed_by=?,version=version+1 WHERE company_id=? AND id=?",complete?1:0,complete?java.sql.Timestamp.from(java.time.Instant.now()):null,complete?u.id():null,u.companyId(),itemId); }
+    @Transactional public void deletePlan(ManagementUser u,long id) { access(u,"crm:plan:delete"); ensurePlanEditable(u,id);Map<String,Object> plan=db.queryForMap("SELECT owner_user_id,plan_date FROM crm_daily_plan WHERE company_id=? AND id=? FOR UPDATE",u.companyId(),id);if(!db.queryForList("SELECT 1 FROM crm_daily_plan_item i JOIN crm_daily_plan source ON source.id=i.daily_plan_id AND source.company_id=i.company_id WHERE i.company_id=? AND i.collaborator_user_id=? AND i.deleted_at IS NULL AND source.plan_date=? AND source.owner_user_id<>? AND source.deleted_at IS NULL LIMIT 1",u.companyId(),plan.get("owner_user_id"),plan.get("plan_date"),plan.get("owner_user_id")).isEmpty())throw new ManagementException(HttpStatus.CONFLICT,"当日计划包含他人分配的协作项，不能删除");if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=?
+                    AND assignee_user_id IS NOT NULL AND deleted_at IS NULL)
+                """, Boolean.class, u.companyId(), id))) {
+            throw new ManagementException(HttpStatus.CONFLICT, "当日计划含有已指派的计划项，请逐条处理");
+        }
+        db.update("DELETE FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=?",u.companyId(),id); db.update("DELETE FROM crm_daily_plan WHERE company_id=? AND id=?",u.companyId(),id); }
+    @Transactional
+    public void completeItem(ManagementUser user, long itemId, boolean complete) {
+        completePlanItem(PlanPeriod.DAILY, user, itemId, complete);
+    }
+
+    @Transactional
+    public void completePlanItem(PlanPeriod frequency, ManagementUser user, long itemId, boolean complete) {
+        if (user.companyId() == null) throw new ManagementException(HttpStatus.FORBIDDEN, "账号未关联公司");
+        var item = lockPlanItem(frequency, user, itemId);
+        Long assignee = (Long) item.get("assigneeId");
+        if (assignee == null) {
+            access(user, "crm:plan:complete");
+            requireEditablePlanItem(frequency, user, item);
+        } else {
+            access(user, "crm:plan:view");
+            if (assignee != user.id() && ((Long) item.get("ownerId")) != user.id()) {
+                throw new ManagementException(HttpStatus.FORBIDDEN, "仅指派人和被指派人可以更新完成状态");
+            }
+        }
+        db.update(frequency.sql("""
+                UPDATE $item SET is_completed=?,completed_at=?,completed_by=?,version=version+1
+                WHERE company_id=? AND id=? AND is_completed<>?
+                """), complete, complete ? LocalDateTime.now(clock) : null,
+                complete ? user.id() : null, user.companyId(), itemId, complete);
+    }
 
     /** 每周计划以周一作为周期锚点，其他权限范围与每日计划保持一致。 */
     public Map<String,Object> weeklyPlans(ManagementUser u,int year,int month,int page,int pageSize,Long ownerUserId) {
@@ -236,19 +721,54 @@ public class CrmService {
     }
     public List<Map<String,Object>> weeklyPlanDraftItems(ManagementUser u) {
         // 先定位目标周期之前最近的一条每周计划，再只带出该计划的未完成项；不按上一周强制匹配。
-        access(u,"crm:plan:create"); LocalDate monday=LocalDate.now(BUSINESS_ZONE).with(java.time.DayOfWeek.MONDAY);
-        return db.queryForList("SELECT i.content_html contentHtml,CASE WHEN c.id IS NOT NULL AND c.owner_user_id=? THEN i.customer_id ELSE NULL END customerId,i.collaborator_user_id collaboratorUserId,collab.display_name collaboratorName,i.remark FROM crm_weekly_plan p JOIN crm_weekly_plan_item i ON i.weekly_plan_id=p.id AND i.company_id=p.company_id AND i.deleted_at IS NULL LEFT JOIN crm_customer c ON c.company_id=i.company_id AND c.id=i.customer_id AND c.deleted_at IS NULL LEFT JOIN sys_user collab ON collab.id=i.collaborator_user_id WHERE p.company_id=? AND p.owner_user_id=? AND p.week_start=(SELECT previous.week_start FROM crm_weekly_plan previous WHERE previous.company_id=? AND previous.owner_user_id=? AND previous.week_start<? AND previous.deleted_at IS NULL ORDER BY previous.week_start DESC,previous.id DESC LIMIT 1) AND p.deleted_at IS NULL AND i.is_completed=0 ORDER BY i.sort_order,i.id",u.id(),u.companyId(),u.id(),u.companyId(),u.id(),monday);
+        access(u,"crm:plan:create"); LocalDate monday=LocalDate.now(clock).with(java.time.DayOfWeek.MONDAY);
+        return db.queryForList("SELECT i.content_html contentHtml,CASE WHEN c.id IS NOT NULL AND c.owner_user_id=? THEN i.customer_id ELSE NULL END customerId,i.collaborator_user_id collaboratorUserId,collab.display_name collaboratorName,i.remark FROM crm_weekly_plan p JOIN crm_weekly_plan_item i ON i.weekly_plan_id=p.id AND i.company_id=p.company_id AND i.deleted_at IS NULL LEFT JOIN crm_customer c ON c.company_id=i.company_id AND c.id=i.customer_id AND c.deleted_at IS NULL LEFT JOIN sys_user collab ON collab.id=i.collaborator_user_id WHERE p.company_id=? AND p.owner_user_id=? AND p.week_start=(SELECT previous.week_start FROM crm_weekly_plan previous WHERE previous.company_id=? AND previous.owner_user_id=? AND previous.week_start<? AND previous.deleted_at IS NULL ORDER BY previous.week_start DESC,previous.id DESC LIMIT 1) AND p.deleted_at IS NULL AND i.is_completed=0 AND i.plan_name IS NULL AND i.assignee_user_id IS NULL ORDER BY i.sort_order,i.id",u.id(),u.companyId(),u.id(),u.companyId(),u.id(),monday);
     }
     @Transactional public long createWeeklyPlan(ManagementUser u,PlanInput in) {
-        access(u,"crm:plan:create"); LocalDate today=LocalDate.now(BUSINESS_ZONE); LocalDate monday=today.with(java.time.DayOfWeek.MONDAY);
+        access(u,"crm:plan:create"); LocalDate today=LocalDate.now(clock); LocalDate monday=today.with(java.time.DayOfWeek.MONDAY);
         Long existing=db.query("SELECT id FROM crm_weekly_plan WHERE company_id=? AND owner_user_id=? AND week_start=? AND deleted_at IS NULL",rs->rs.next()?rs.getLong(1):null,u.companyId(),u.id(),monday);
         if(existing!=null)throw new ManagementException(HttpStatus.CONFLICT,"本周已存在每周计划，请在列表中编辑");
         long id=insert("INSERT INTO crm_weekly_plan(company_id,owner_user_id,owner_org_id,week_start,created_by,updated_by) VALUES(?,?,(SELECT p.org_unit_id FROM sys_user_position up JOIN sys_position p ON p.id=up.position_id WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL ORDER BY up.id LIMIT 1),?,?,?)",u.companyId(),u.id(),u.companyId(),u.id(),monday,u.id(),u.id());
         replaceWeeklyItems(u,id,in.items()); return id;
     }
-    @Transactional public void updateWeeklyPlan(ManagementUser u,long id,PlanInput in) { access(u,"crm:plan:edit"); ensureWeeklyPlanEditable(u,id); replaceWeeklyItems(u,id,in.items()); }
-    @Transactional public void deleteWeeklyPlan(ManagementUser u,long id) { access(u,"crm:plan:delete"); ensureWeeklyPlanEditable(u,id);Map<String,Object> plan=db.queryForMap("SELECT owner_user_id,week_start FROM crm_weekly_plan WHERE company_id=? AND id=?",u.companyId(),id);if(!db.queryForList("SELECT 1 FROM crm_weekly_plan_item i JOIN crm_weekly_plan source ON source.id=i.weekly_plan_id AND source.company_id=i.company_id WHERE i.company_id=? AND i.collaborator_user_id=? AND i.deleted_at IS NULL AND source.week_start=? AND source.owner_user_id<>? AND source.deleted_at IS NULL LIMIT 1",u.companyId(),plan.get("owner_user_id"),plan.get("week_start"),plan.get("owner_user_id")).isEmpty())throw new ManagementException(HttpStatus.CONFLICT,"本周计划包含他人分配的协作项，不能删除");db.update("DELETE FROM crm_weekly_plan_item WHERE company_id=? AND weekly_plan_id=?",u.companyId(),id); db.update("DELETE FROM crm_weekly_plan WHERE company_id=? AND id=?",u.companyId(),id); }
-    @Transactional public void completeWeeklyItem(ManagementUser u,long itemId,boolean complete) { access(u,"crm:plan:complete"); Long planId=db.queryForObject("SELECT weekly_plan_id FROM crm_weekly_plan_item WHERE company_id=? AND id=? AND deleted_at IS NULL",Long.class,u.companyId(),itemId); ensureWeeklyPlanEditable(u,planId); db.update("UPDATE crm_weekly_plan_item SET is_completed=?,completed_at=?,completed_by=?,version=version+1 WHERE company_id=? AND id=?",complete?1:0,complete?java.sql.Timestamp.from(java.time.Instant.now()):null,complete?u.id():null,u.companyId(),itemId); }
+    @Transactional
+    public void updateWeeklyPlan(ManagementUser user, long id, PlanInput input) {
+        access(user, "crm:plan:edit");
+        lockLegacyWeeklyPlan(user, id);
+        replaceWeeklyItems(user, id, input.items());
+    }
+
+    @Transactional
+    public void deleteWeeklyPlan(ManagementUser user, long id) {
+        access(user, "crm:plan:delete");
+        var plan = lockLegacyWeeklyPlan(user, id);
+        if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM crm_weekly_plan_item i
+                    JOIN crm_weekly_plan source ON source.id=i.weekly_plan_id AND source.company_id=i.company_id
+                    WHERE i.company_id=? AND i.collaborator_user_id=? AND i.deleted_at IS NULL
+                        AND source.week_start=? AND source.owner_user_id<>? AND source.deleted_at IS NULL)
+                """, Boolean.class, user.companyId(), user.id(), plan.get("week_start"), user.id()))) {
+            throw new ManagementException(HttpStatus.CONFLICT, "本周计划包含他人分配的协作项，不能删除");
+        }
+        db.update("DELETE FROM crm_weekly_plan_item WHERE company_id=? AND weekly_plan_id=?", user.companyId(), id);
+        db.update("DELETE FROM crm_weekly_plan WHERE company_id=? AND id=?", user.companyId(), id);
+    }
+
+    private Map<String, Object> lockLegacyWeeklyPlan(ManagementUser user, long id) {
+        ensureWeeklyPlanEditable(user, id);
+        var plan = db.queryForMap("""
+                SELECT week_start FROM crm_weekly_plan
+                WHERE company_id=? AND id=? AND deleted_at IS NULL FOR UPDATE
+                """, user.companyId(), id);
+        if (Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM crm_weekly_plan_item WHERE company_id=? AND weekly_plan_id=?
+                    AND deleted_at IS NULL AND (plan_name IS NOT NULL OR assignee_user_id IS NOT NULL))
+                """, Boolean.class, user.companyId(), id))) {
+            throw new ManagementException(HttpStatus.CONFLICT, "请在新版每周计划列表中逐条处理计划项");
+        }
+        return plan;
+    }
+
     private void replaceWeeklyItems(ManagementUser u,long planId,List<PlanItem> items) {
         if(items==null)items=List.of(); List<Long> retained=items.stream().filter(item->item.contentHtml()!=null&&!item.contentHtml().isBlank()).map(PlanItem::id).filter(java.util.Objects::nonNull).distinct().toList();
         if(retained.isEmpty())db.update("UPDATE crm_weekly_plan_item SET deleted_at=NOW() WHERE company_id=? AND weekly_plan_id=? AND deleted_at IS NULL",u.companyId(),planId);
@@ -273,22 +793,29 @@ public class CrmService {
         return total==null?0:total;
     }
     private void ensureWeeklyPlanVisible(ManagementUser u,long id){if(db.queryForList("SELECT p.id FROM crm_weekly_plan p WHERE p.company_id=? AND p.id=? AND p.deleted_at IS NULL AND "+planScope(u),u.companyId(),id).isEmpty())throw new ManagementException(HttpStatus.NOT_FOUND,"每周计划不存在或无权查看");}
-    private void ensureWeeklyPlanEditable(ManagementUser u,long id){ensureWeeklyPlanVisible(u,id);Map<String,Object> plan=db.queryForMap("SELECT owner_user_id,week_start FROM crm_weekly_plan WHERE company_id=? AND id=?",u.companyId(),id);if(((Number)plan.get("owner_user_id")).longValue()!=u.id())throw new ManagementException(HttpStatus.FORBIDDEN,"仅计划归属人可以编辑或删除计划");if(((java.sql.Date)plan.get("week_start")).toLocalDate().plusDays(6).isBefore(LocalDate.now(BUSINESS_ZONE)))throw new ManagementException(HttpStatus.CONFLICT,"已过期的每周计划只能查看，不能编辑");}
+    private void ensureWeeklyPlanEditable(ManagementUser u,long id){ensureWeeklyPlanVisible(u,id);Map<String,Object> plan=db.queryForMap("SELECT owner_user_id,week_start FROM crm_weekly_plan WHERE company_id=? AND id=?",u.companyId(),id);if(((Number)plan.get("owner_user_id")).longValue()!=u.id())throw new ManagementException(HttpStatus.FORBIDDEN,"仅计划归属人可以编辑或删除计划");if(((java.sql.Date)plan.get("week_start")).toLocalDate().plusDays(6).isBefore(LocalDate.now(clock)))throw new ManagementException(HttpStatus.CONFLICT,"已过期的每周计划只能查看，不能编辑");}
 
     private void replaceItems(ManagementUser u,long planId,List<PlanItem> items) {
         if(items==null)items=List.of();
+        var namedItems = Set.copyOf(db.queryForList("""
+                SELECT id FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=?
+                    AND deleted_at IS NULL AND assignee_user_id IS NULL AND plan_name IS NOT NULL
+                """, Long.class, u.companyId(), planId));
+        // 旧版整日表单仍可提交，新版按名称录入的计划允许没有正文。
+        var submitted = items.stream().filter(item ->
+                trim(item.contentHtml()) != null || (item.id() != null && namedItems.contains(item.id()))).toList();
         // 只软删除本次提交中被移除的项目，保留仍存在项目的 ID 与完成状态。
-        List<Long> retained=items.stream().filter(item->item.contentHtml()!=null&&!item.contentHtml().isBlank()).map(PlanItem::id).filter(java.util.Objects::nonNull).distinct().toList();
-        if(retained.isEmpty())db.update("UPDATE crm_daily_plan_item SET deleted_at=NOW() WHERE company_id=? AND daily_plan_id=? AND deleted_at IS NULL",u.companyId(),planId);
-        else db.update("UPDATE crm_daily_plan_item SET deleted_at=NOW() WHERE company_id=? AND daily_plan_id=? AND deleted_at IS NULL AND id NOT IN ("+String.join(",",retained.stream().map(x->"?").toList())+")",concat(new Object[]{u.companyId(),planId},retained.toArray()));
+        List<Long> retained=submitted.stream().map(PlanItem::id).filter(Objects::nonNull).distinct().toList();
+        if(retained.isEmpty())db.update("UPDATE crm_daily_plan_item SET deleted_at=NOW() WHERE company_id=? AND daily_plan_id=? AND deleted_at IS NULL AND assignee_user_id IS NULL",u.companyId(),planId);
+        else db.update("UPDATE crm_daily_plan_item SET deleted_at=NOW() WHERE company_id=? AND daily_plan_id=? AND deleted_at IS NULL AND assignee_user_id IS NULL AND id NOT IN ("+String.join(",",retained.stream().map(x->"?").toList())+")",concat(new Object[]{u.companyId(),planId},retained.toArray()));
         LocalDate planDate=db.queryForObject("SELECT plan_date FROM crm_daily_plan WHERE company_id=? AND id=?",LocalDate.class,u.companyId(),planId);
         int order=0;
-        for(PlanItem item:items){if(item.contentHtml()==null||item.contentHtml().isBlank())continue;
+        for(PlanItem item:submitted){
             Long customer=item.customerId(); if(customer!=null){ensureCustomerVisible(u,customer); Long owner=db.queryForObject("SELECT owner_user_id FROM crm_customer WHERE company_id=? AND id=? AND deleted_at IS NULL",Long.class,u.companyId(),customer); if(owner!=u.id())throw new ManagementException(HttpStatus.FORBIDDEN,"计划只能关联自己负责的客户");}
             Long collaborator=validatedPlanCollaborator(u,item.collaboratorUserId());
-            String safe=sanitize(item.contentHtml());String text=safe.replaceAll("<[^>]*>"," ").replaceAll("\\s+"," ").trim();
+            String safe=item.contentHtml()==null?"":sanitize(item.contentHtml());String text=safe.replaceAll("<[^>]*>"," ").replaceAll("\\s+"," ").trim();
             if(item.id()!=null){
-                int changed=db.update("UPDATE crm_daily_plan_item SET content_html=?,content_text=?,customer_id=?,collaborator_user_id=?,remark=?,sort_order=?,version=version+1 WHERE company_id=? AND daily_plan_id=? AND id=? AND deleted_at IS NULL",safe,text,customer,collaborator,trim(item.remark()),order++,u.companyId(),planId,item.id());
+                int changed=db.update("UPDATE crm_daily_plan_item SET content_html=?,content_text=?,customer_id=?,collaborator_user_id=?,remark=?,sort_order=?,version=version+1 WHERE company_id=? AND daily_plan_id=? AND id=? AND deleted_at IS NULL AND assignee_user_id IS NULL",safe,text,customer,collaborator,trim(item.remark()),order++,u.companyId(),planId,item.id());
                 if(changed!=1)throw new ManagementException(HttpStatus.BAD_REQUEST,"计划项无效或已被移除");
             }else insert("INSERT INTO crm_daily_plan_item(company_id,daily_plan_id,content_html,content_text,customer_id,collaborator_user_id,remark,sort_order,created_by) VALUES(?,?,?,?,?,?,?,?,?)",u.companyId(),planId,safe,text,customer,collaborator,trim(item.remark()),order++,u.id());
             if(collaborator!=null)ensureDailyPlanForCollaborator(u,collaborator,planDate,new java.util.HashSet<>());
@@ -309,7 +836,7 @@ public class CrmService {
         long planId=insert("INSERT INTO crm_daily_plan(company_id,owner_user_id,owner_org_id,plan_date,created_by,updated_by) VALUES(?,?,(SELECT p.org_unit_id FROM sys_user_position up JOIN sys_position p ON p.id=up.position_id WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL ORDER BY up.id LIMIT 1),?,?,?)",operator.companyId(),ownerUserId,operator.companyId(),ownerUserId,date,operator.id(),operator.id());
         Long previous=db.query("SELECT id FROM crm_daily_plan WHERE company_id=? AND owner_user_id=? AND plan_date<? AND deleted_at IS NULL ORDER BY plan_date DESC,id DESC LIMIT 1",rs->rs.next()?rs.getLong(1):null,operator.companyId(),ownerUserId,date);
         if(previous!=null){
-            db.update("INSERT INTO crm_daily_plan_item(company_id,daily_plan_id,content_html,content_text,customer_id,collaborator_user_id,remark,is_completed,sort_order,created_by) SELECT company_id,?,content_html,content_text,customer_id,collaborator_user_id,remark,0,sort_order,? FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=? AND deleted_at IS NULL AND is_completed=0",planId,operator.id(),operator.companyId(),previous);
+            db.update("INSERT INTO crm_daily_plan_item(company_id,daily_plan_id,plan_name,priority,content_html,content_text,customer_id,collaborator_user_id,remark,is_completed,sort_order,created_by) SELECT company_id,?,plan_name,priority,content_html,content_text,customer_id,collaborator_user_id,remark,0,sort_order,? FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=? AND deleted_at IS NULL AND assignee_user_id IS NULL AND is_completed=0",planId,operator.id(),operator.companyId(),previous);
             for(Long collaborator:db.queryForList("SELECT DISTINCT collaborator_user_id FROM crm_daily_plan_item WHERE company_id=? AND daily_plan_id=? AND collaborator_user_id IS NOT NULL AND deleted_at IS NULL",Long.class,operator.companyId(),planId))ensureDailyPlanForCollaborator(operator,collaborator,date,creating);
         }
         creating.remove(key);
@@ -323,7 +850,7 @@ public class CrmService {
         long planId=insert("INSERT INTO crm_weekly_plan(company_id,owner_user_id,owner_org_id,week_start,created_by,updated_by) VALUES(?,?,(SELECT p.org_unit_id FROM sys_user_position up JOIN sys_position p ON p.id=up.position_id WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL ORDER BY up.id LIMIT 1),?,?,?)",operator.companyId(),ownerUserId,operator.companyId(),ownerUserId,weekStart,operator.id(),operator.id());
         Long previous=db.query("SELECT id FROM crm_weekly_plan WHERE company_id=? AND owner_user_id=? AND week_start<? AND deleted_at IS NULL ORDER BY week_start DESC,id DESC LIMIT 1",rs->rs.next()?rs.getLong(1):null,operator.companyId(),ownerUserId,weekStart);
         if(previous!=null){
-            db.update("INSERT INTO crm_weekly_plan_item(company_id,weekly_plan_id,content_html,content_text,customer_id,collaborator_user_id,remark,is_completed,sort_order,created_by) SELECT company_id,?,content_html,content_text,customer_id,collaborator_user_id,remark,0,sort_order,? FROM crm_weekly_plan_item WHERE company_id=? AND weekly_plan_id=? AND deleted_at IS NULL AND is_completed=0",planId,operator.id(),operator.companyId(),previous);
+            db.update("INSERT INTO crm_weekly_plan_item(company_id,weekly_plan_id,content_html,content_text,customer_id,collaborator_user_id,remark,is_completed,sort_order,created_by) SELECT company_id,?,content_html,content_text,customer_id,collaborator_user_id,remark,0,sort_order,? FROM crm_weekly_plan_item WHERE company_id=? AND weekly_plan_id=? AND deleted_at IS NULL AND is_completed=0 AND plan_name IS NULL AND assignee_user_id IS NULL",planId,operator.id(),operator.companyId(),previous);
             for(Long collaborator:db.queryForList("SELECT DISTINCT collaborator_user_id FROM crm_weekly_plan_item WHERE company_id=? AND weekly_plan_id=? AND collaborator_user_id IS NOT NULL AND deleted_at IS NULL",Long.class,operator.companyId(),planId))ensureWeeklyPlanForCollaborator(operator,collaborator,weekStart,creating);
         }
         creating.remove(key);
@@ -363,7 +890,10 @@ public class CrmService {
         return "(p.owner_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_org_unit mgrorg WHERE mgrorg.company_id=p.company_id AND p.owner_org_id IS NOT NULL AND EXISTS(SELECT 1 FROM sys_org_unit emporg WHERE emporg.company_id=p.company_id AND emporg.id=p.owner_org_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%')) AND (mgrorg.manager_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position mp WHERE mp.company_id=mgrorg.company_id AND mp.user_id="+u.id()+" AND mp.position_id=mgrorg.manager_position_id AND mp.status='ENABLED' AND mp.deleted_at IS NULL))))";
     }
     private boolean team(ManagementUser u,String permission){return u.permissions().contains("*")||u.roles().contains("COMPANY_ADMIN")||u.permissions().contains(permission);}
-    private void access(ManagementUser u,String p){if(!(u.permissions().contains("*")||u.roles().contains("COMPANY_ADMIN")||u.permissions().contains(p)))throw new ManagementException(HttpStatus.FORBIDDEN,"当前岗位未配置CRM操作权限："+p);if(u.companyId()==null)throw new ManagementException(HttpStatus.FORBIDDEN,"账号未关联公司");}
+    private boolean hasAccess(ManagementUser u, String permission) {
+        return u.permissions().contains("*") || u.roles().contains("COMPANY_ADMIN") || u.permissions().contains(permission);
+    }
+    private void access(ManagementUser u,String p){if(!hasAccess(u,p))throw new ManagementException(HttpStatus.FORBIDDEN,"当前岗位未配置CRM操作权限："+p);if(u.companyId()==null)throw new ManagementException(HttpStatus.FORBIDDEN,"账号未关联公司");}
     private void validateCategory(ManagementUser u,Long categoryId){if(categoryId!=null&&db.queryForList("SELECT id FROM crm_customer_category WHERE company_id=? AND id=? AND deleted_at IS NULL",u.companyId(),categoryId).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"客户分类不存在");}
     private void validateSource(String source){String value=trim(source);if(value!=null&&!List.of("抖音","小红书","老客户推荐","设计师推荐","材料商推荐","扫楼","其他").contains(value))throw new ManagementException(HttpStatus.BAD_REQUEST,"客户来源渠道无效");}
     private void validateAssignable(ManagementUser u,long user){if(db.queryForList("SELECT 1 FROM sys_user_company uc JOIN sys_user us ON us.id=uc.user_id WHERE uc.company_id=? AND uc.user_id=? AND uc.status='ENABLED' AND us.status='ENABLED' AND us.deleted_at IS NULL",u.companyId(),user).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"负责人必须是本公司启用用户");if(db.queryForList("SELECT 1 FROM sys_permission p WHERE p.permission_code='crm:customer:view' AND p.status='ENABLED' AND p.deleted_at IS NULL AND (EXISTS(SELECT 1 FROM sys_user_position up JOIN sys_position_permission pp ON pp.position_id=up.position_id AND pp.company_id=up.company_id WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL AND pp.permission_id=p.id) OR EXISTS(SELECT 1 FROM sys_user_permission uperm WHERE uperm.company_id=? AND uperm.user_id=? AND uperm.permission_id=p.id))",u.companyId(),user,u.companyId(),user).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"负责人尚未获得CRM权限");}

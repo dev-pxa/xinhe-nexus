@@ -83,17 +83,18 @@ public class AttendanceLeaveService {
         Preview preview = preview(actor, input.startDate(), input.endDate(), route);
         if (preview.days().stream().noneMatch(Day::workday)) throw bad("所选日期均为休息日，请选择应出勤日");
         if (!preview.conflictDates().isEmpty()) throw conflict("已有待审或已通过的请假日期 " + preview.conflictDates());
+        String status = route.managerId() == null ? "PENDING_FINAL" : "PENDING_MANAGER";
         var key = new GeneratedKeyHolder();
         db.update(connection -> {
             var statement = connection.prepareStatement("""
                     INSERT INTO oa_attendance_leave_request(
                         company_id,applicant_id,applicant_name,department_name,leave_type,start_date,end_date,reason,
-                        manager_id,manager_name,final_reviewer_id,final_reviewer_name)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                        manager_id,manager_name,final_reviewer_id,final_reviewer_name,status)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, Statement.RETURN_GENERATED_KEYS);
             Object[] args = {actor.companyId(), actor.id(), actor.name(), route.departmentName(), input.leaveType(),
                     input.startDate(), input.endDate(), reason, route.managerId(), route.managerName(),
-                    route.finalReviewerId(), route.finalReviewerName()};
+                    route.finalReviewerId(), route.finalReviewerName(), status};
             for (int i = 0; i < args.length; i++) statement.setObject(i + 1, args[i]);
             return statement;
         }, key);
@@ -110,7 +111,7 @@ public class AttendanceLeaveService {
                     VALUES(?,?,?,?)
                     """, id, attachment.fileName(), attachment.contentType(), attachment.bytes());
         }
-        events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, "PENDING_MANAGER", ApprovalReminder.Trigger.AUTOMATIC));
+        events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, status, ApprovalReminder.Trigger.AUTOMATIC));
         return id;
     }
 
@@ -121,7 +122,7 @@ public class AttendanceLeaveService {
                     WHERE company_id=? AND
                          (manager_id=? OR (final_reviewer_id=? AND
                              (status='PENDING_FINAL' OR final_acted_at IS NOT NULL OR
-                                 (status='WITHDRAWN' AND manager_acted_at IS NOT NULL))))
+                                 (status='WITHDRAWN' AND (manager_id IS NULL OR manager_acted_at IS NOT NULL)))))
                     ORDER BY id DESC
                     """, actor.companyId(), actor.id(), actor.id());
         }
@@ -229,7 +230,7 @@ public class AttendanceLeaveService {
                 WHERE company_id=? AND id=? AND
                     (applicant_id=? OR manager_id=? OR (final_reviewer_id=? AND
                         (status='PENDING_FINAL' OR final_acted_at IS NOT NULL OR
-                            (status='WITHDRAWN' AND manager_acted_at IS NOT NULL))))
+                            (status='WITHDRAWN' AND (manager_id IS NULL OR manager_acted_at IS NOT NULL)))))
                 """, actor.companyId(), id, actor.id(), actor.id(), actor.id());
         if (rows.isEmpty()) throw missing();
         return rows.get(0);
@@ -266,25 +267,25 @@ public class AttendanceLeaveService {
 
     private Route approvalRoute(ManagementUser actor) {
         var manager = OrganizationApprovers.nearest(db, actor.companyId(), actor.id(), null);
-        if (manager == null) {
-            throw bad("本部门及上级组织均未找到可审批您的负责人，请联系公司管理员配置");
-        }
-        long managerId = number(manager, "id");
-        String departmentName = (String) manager.get("departmentName");
-        String managerName = (String) manager.get("name");
-        if (number(manager, "managerIsAdmin") == 1) {
+        Long managerId = manager == null ? null : number(manager, "id");
+        String departmentName = manager == null
+                ? (String) OrganizationApprovers.applicantDepartment(db, actor.companyId(), actor.id())
+                        .getOrDefault("departmentName", "未分配部门")
+                : (String) manager.get("departmentName");
+        String managerName = manager == null ? "未配置" : (String) manager.get("name");
+        if (manager != null && number(manager, "managerIsAdmin") == 1) {
             return new Route(departmentName, managerId, managerName, null, null);
         }
         List<Map<String, Object>> finals = db.queryForList("""
                 SELECT u.id,u.display_name AS name FROM sys_user_company uc
                 JOIN sys_user u ON u.id=uc.user_id AND u.status='ENABLED' AND u.deleted_at IS NULL
                 WHERE uc.company_id=? AND uc.is_company_admin=1 AND uc.status='ENABLED'
-                  AND uc.deleted_at IS NULL AND u.id NOT IN (?,?)
+                  AND uc.deleted_at IS NULL AND u.id <> ? AND NOT (u.id <=> ?)
                 ORDER BY uc.id LIMIT 1
                 """, actor.companyId(), actor.id(), managerId);
         if (finals.isEmpty()) {
-            throw bad("已匹配初审人 " + manager.get("name")
-                    + "，请配置另一位公司顶层管理员负责终审");
+            throw bad(manager == null ? "未找到可用的请假终审人，请配置公司顶层管理员负责终审"
+                    : "已匹配初审人 " + managerName + "，请配置另一位公司顶层管理员负责终审");
         }
         var reviewer = finals.get(0);
         return new Route(departmentName, managerId, managerName,
@@ -386,6 +387,6 @@ public class AttendanceLeaveService {
         boolean workday() { return dayType == AttendanceCalendar.DayType.WORKDAY; }
     }
     public record Attachment(String fileName, String contentType, byte[] bytes) {}
-    private record Route(String departmentName, long managerId, String managerName,
+    private record Route(String departmentName, Long managerId, String managerName,
                          Long finalReviewerId, String finalReviewerName) {}
 }

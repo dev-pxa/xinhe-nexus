@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,6 +29,11 @@ import org.springframework.web.multipart.MultipartFile;
 public class ExpenseService {
     private static final List<String> CATEGORIES = List.of("ACCOMMODATION", "MEAL", "TRANSPORT", "OTHER");
     private static final DateTimeFormatter CLAIM_NO_TIME = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+    private static final ZoneId EXPENSE_ZONE = ZoneId.of("Asia/Shanghai");
+    private static final String FUTURE_DATE_ERROR = "费用日期不能晚于今天";
+    private static final String DIRECT_FINAL_FIRST_NODE = """
+            n.sequence_no=1 AND ((n.node_type='FINAL_APPROVER' AND n.status='PENDING')
+                              OR (n.node_type='DEPARTMENT_MANAGER' AND n.status='SKIPPED'))""";
 
     private final JdbcTemplate jdbcTemplate;
     private final Path uploadRoot;
@@ -48,15 +54,15 @@ public class ExpenseService {
                 SELECT id, claim_no AS claimNo, total_amount AS totalAmount, status,
                        current_reviewer_id AS currentReviewerId, submitted_at AS submittedAt,
                        approval_round AS approvalRound, version,
-                       (status='REVIEWING' AND current_reviewer_id IS NOT NULL AND EXISTS(
+                       (status='REVIEWING' AND EXISTS(
                            SELECT 1 FROM oa_expense_approval_node n WHERE n.claim_id=oa_expense_claim.id
-                             AND n.approval_round=oa_expense_claim.approval_round AND n.sequence_no=1
-                             AND n.node_type='FINAL_APPROVER' AND n.status='PENDING')) AS directFinalApproval,
+                             AND n.approval_round=oa_expense_claim.approval_round
+                             AND %s)) AS directFinalApproval,
                        created_at AS createdAt, updated_at AS updatedAt
                 FROM oa_expense_claim
                 WHERE company_id = ? AND applicant_user_id = ? AND deleted_at IS NULL
                 ORDER BY updated_at DESC, id DESC
-                """, user.companyId(), user.id());
+                """.formatted(DIRECT_FINAL_FIRST_NODE), user.companyId(), user.id());
     }
 
     public List<Map<String, Object>> listPending(ManagementUser user) {
@@ -110,8 +116,11 @@ public class ExpenseService {
                 LEFT JOIN sys_user u ON u.id = n.reviewer_user_id
                 WHERE n.claim_id = ? ORDER BY n.approval_round, n.sequence_no
                 """, claimId);
-        if (approvalNodes.isEmpty() && ("DRAFT".equals(claim.get("status")) || "REJECTED".equals(claim.get("status")))) {
-            approvalNodes = approvalPreview(((Number) claim.get("companyId")).longValue(), ((Number) claim.get("applicantUserId")).longValue());
+        if ("DRAFT".equals(claim.get("status")) || "REJECTED".equals(claim.get("status"))) {
+            var preview = approvalPreview(((Number) claim.get("companyId")).longValue(), ((Number) claim.get("applicantUserId")).longValue());
+            int nextRound = ((Number) claim.get("approvalRound")).intValue() + 1;
+            preview.forEach(node -> node.put("approvalRound", nextRound));
+            approvalNodes.addAll(preview);
         }
         claim.put("approvalNodes", approvalNodes);
         claim.put("canReview", canReview(user, claim));
@@ -136,8 +145,12 @@ public class ExpenseService {
         Map<String, Object> claim = claim(user, claimId);
         ensureEditable(claim);
         List<ItemRequest> items = request.items() == null ? List.of() : request.items();
+        LocalDate today = LocalDate.now(EXPENSE_ZONE);
         for (ItemRequest item : items) {
             validateCategory(item.expenseCategory());
+            if (item.expenseDate() != null && item.expenseDate().isAfter(today)) {
+                throw new IllegalArgumentException(FUTURE_DATE_ERROR);
+            }
             if (item.amount() == null || item.amount().compareTo(BigDecimal.ZERO) < 0) {
                 throw new IllegalArgumentException("费用金额不能小于0");
             }
@@ -184,26 +197,30 @@ public class ExpenseService {
                 "SELECT COUNT(*) AS count FROM oa_expense_item WHERE claim_id = ? AND (expense_date IS NULL OR expense_location IS NULL OR amount <= 0)",
                 claimId).get("count");
         if (invalid != null && invalid.longValue() > 0) throw new IllegalArgumentException("费用明细的日期、地点和金额必须填写完整");
-        List<Map<String, Object>> route = approvalPreview(user.companyId(), user.id());
-        Map<String,Object> firstNode = route.get(0);
-        if (firstNode.get("reviewerUserId") == null) {
-            throw new IllegalArgumentException("本部门及上级组织未配置有效负责人，无法提交报销");
+        if (Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM oa_expense_item WHERE claim_id = ? AND expense_date > ?)
+                """, Boolean.class, claimId, LocalDate.now(EXPENSE_ZONE)))) {
+            throw new IllegalArgumentException(FUTURE_DATE_ERROR);
         }
-        boolean directFinal = "FINAL_APPROVER".equals(firstNode.get("nodeType"));
-        if (finalApprovers(user.companyId(), user.id()).isEmpty()) {
+        var finals = finalApprovers(user.companyId(), user.id());
+        if (finals.isEmpty()) {
             throw new IllegalArgumentException("未找到可用的报销最终审批人，请在权限配置中授予“报销最终审批”权限");
         }
+        var route = approvalPreview(user.companyId(), user.id(), finals);
+        var firstNode = route.getFirst();
+        var activeNode = "SKIPPED".equals(firstNode.get("status")) ? route.get(1) : firstNode;
+        String status = "FINAL_APPROVER".equals(activeNode.get("nodeType")) ? "REVIEWING" : "PENDING";
         int nextRound = ((Number) claim.get("approvalRound")).intValue() + 1;
         for (Map<String, Object> node : route) {
             jdbcTemplate.update("""
                     INSERT INTO oa_expense_approval_node
                         (claim_id, approval_round, sequence_no, node_type, org_unit_id,
                          org_name_snapshot, reviewer_user_id, reviewer_name_snapshot,
-                         reviewer_position_id, reviewer_position_name_snapshot)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         reviewer_position_id, reviewer_position_name_snapshot, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, claimId, nextRound, node.get("sequenceNo"), node.get("nodeType"),
                     node.get("orgUnitId"), node.get("orgName"), node.get("reviewerUserId"),
-                    node.get("reviewerName"), node.get("reviewerPositionId"), node.get("reviewerPositionName"));
+                    node.get("reviewerName"), node.get("reviewerPositionId"), node.get("reviewerPositionName"), node.get("status"));
         }
         int updated = jdbcTemplate.update("""
                 UPDATE oa_expense_claim
@@ -211,10 +228,10 @@ public class ExpenseService {
                     approval_round = ?, submitted_at = NOW(), approved_at = NULL,
                     rejected_at = NULL, version = version + 1
                 WHERE id = ? AND version = ? AND status IN ('DRAFT', 'REJECTED')
-                """, directFinal ? "REVIEWING" : "PENDING", firstNode.get("reviewerUserId"), firstNode.get("applicantOrgId"),
+                """, status, activeNode.get("reviewerUserId"), firstNode.get("applicantOrgId"),
                 nextRound, claimId, version);
         if (updated != 1) throw conflict();
-        events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, directFinal ? "REVIEWING" : "PENDING", ApprovalReminder.Trigger.AUTOMATIC, nextRound));
+        events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, status, ApprovalReminder.Trigger.AUTOMATIC, nextRound));
     }
 
     @Transactional
@@ -474,12 +491,11 @@ public class ExpenseService {
     }
 
     private boolean isDirectFinalApproval(Map<String,Object> claim) {
-        if (!"REVIEWING".equals(claim.get("status")) || claim.get("currentReviewerId") == null) return false;
+        if (!"REVIEWING".equals(claim.get("status"))) return false;
         Integer nodes = jdbcTemplate.queryForObject("""
-                SELECT COUNT(*) FROM oa_expense_approval_node
-                WHERE claim_id=? AND approval_round=? AND sequence_no=1
-                  AND node_type='FINAL_APPROVER' AND status='PENDING'
-                """, Integer.class, claim.get("id"), claim.get("approvalRound"));
+                SELECT COUNT(*) FROM oa_expense_approval_node n
+                WHERE n.claim_id=? AND n.approval_round=? AND %s
+                """.formatted(DIRECT_FINAL_FIRST_NODE), Integer.class, claim.get("id"), claim.get("approvalRound"));
         return nodes != null && nodes == 1;
     }
 
@@ -518,6 +534,10 @@ public class ExpenseService {
     private String extension(String name) { if (name == null || !name.contains(".")) return ""; return name.substring(name.lastIndexOf('.')).toLowerCase(); }
 
     private List<Map<String, Object>> approvalPreview(long companyId, long applicantUserId) {
+        return approvalPreview(companyId, applicantUserId, finalApprovers(companyId, applicantUserId));
+    }
+
+    private List<Map<String, Object>> approvalPreview(long companyId, long applicantUserId, List<Map<String, Object>> finals) {
         var superior = OrganizationApprovers.nearest(jdbcTemplate, companyId, applicantUserId, null);
         List<Map<String,Object>> nodes = new ArrayList<>();
         Map<String,Object> manager = new java.util.LinkedHashMap<>();
@@ -526,9 +546,14 @@ public class ExpenseService {
         manager.put("nodeType", "DEPARTMENT_MANAGER");
         manager.put("status", "PENDING");
         manager.put("preview", true);
-        manager.put("reviewerName", "待配置本部门或上级部门负责人");
-        var finals = finalApprovers(companyId, applicantUserId);
-        if (superior != null) {
+        if (superior == null) {
+            var department = OrganizationApprovers.applicantDepartment(jdbcTemplate, companyId, applicantUserId);
+            manager.put("applicantOrgId", department.get("applicantOrgId"));
+            manager.put("orgUnitId", department.get("applicantOrgId"));
+            manager.put("orgName", department.get("departmentName"));
+            manager.put("status", "SKIPPED");
+            manager.put("reviewerName", "未配置");
+        } else {
             manager.put("orgUnitId", superior.get("orgUnitId"));
             manager.put("applicantOrgId", superior.get("applicantOrgId"));
             manager.put("orgName", superior.get("orgName"));

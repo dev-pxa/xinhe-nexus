@@ -7,6 +7,20 @@ import org.springframework.jdbc.core.JdbcTemplate;
 final class OrganizationApprovers {
     private OrganizationApprovers() {}
 
+    static Map<String, Object> applicantDepartment(JdbcTemplate db, long companyId, long applicantId) {
+        var rows = db.queryForList("""
+                SELECT o.id AS applicantOrgId, o.org_name AS departmentName
+                FROM sys_user_position up
+                JOIN sys_position p ON p.id=up.position_id AND p.company_id=up.company_id
+                    AND p.status='ENABLED' AND p.deleted_at IS NULL
+                JOIN sys_org_unit o ON o.id=p.org_unit_id AND o.company_id=p.company_id
+                    AND o.status='ENABLED' AND o.deleted_at IS NULL
+                WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL
+                ORDER BY o.org_level DESC, up.id LIMIT 1
+                """, companyId, applicantId);
+        return rows.isEmpty() ? Map.of() : rows.getFirst();
+    }
+
     static Map<String,Object> nearest(JdbcTemplate db, long companyId, long applicantId, String permission) {
         var rows = db.queryForList("""
                 SELECT department.id AS applicantOrgId,department.org_name AS departmentName,

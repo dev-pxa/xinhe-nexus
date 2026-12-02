@@ -5,6 +5,7 @@ import static org.mockito.Mockito.mock;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import org.flywaydb.core.Flyway;
@@ -83,6 +84,63 @@ class ApprovalChainMySqlTest {
 
     private int version(ManagementUser user,long id) {
         return ((Number)expense.detail(user,id).get("version")).intValue();
+    }
+
+    @Test
+    void missingDepartmentManagerRoutesStraightToFinalApproval() {
+        var events = new java.util.ArrayList<Object>();
+        var notifyingExpense = new ExpenseService(db, "/tmp/approval-chain-test", events::add);
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seed();
+            db.update("UPDATE sys_org_unit SET manager_user_id=NULL, manager_position_id=NULL WHERE company_id=12000");
+            long id = claim(EMPLOYEE);
+            var preview = (List<Map<String, Object>>) expense.detail(EMPLOYEE, id).get("approvalNodes");
+            assertEquals("未配置", preview.getFirst().get("reviewerName"));
+            notifyingExpense.submit(EMPLOYEE, id, version(EMPLOYEE, id));
+
+            var submitted = expense.detail(EMPLOYEE, id);
+            assertEquals("REVIEWING", submitted.get("status"));
+            assertEquals(true, submitted.get("canWithdraw"));
+            assertEquals(12001L, ((Number) submitted.get("applicantOrgId")).longValue());
+            var nodes = (List<Map<String, Object>>) submitted.get("approvalNodes");
+            assertEquals("SKIPPED", nodes.getFirst().get("status"));
+            assertEquals("未配置", nodes.getFirst().get("reviewerName"));
+            assertEquals("PENDING", nodes.get(1).get("status"));
+            assertEquals(List.of(new ApprovalReminder(12000, ApprovalCenterService.Kind.EXPENSE, id,
+                    "REVIEWING", ApprovalReminder.Trigger.AUTOMATIC, 1)), events);
+            assertTrue(expense.listPending(ADMIN).stream().anyMatch(row -> ((Number) row.get("id")).longValue() == id));
+            assertTrue(expense.listPending(HEAD).isEmpty());
+
+            expense.withdraw(EMPLOYEE, id, version(EMPLOYEE, id));
+            expense.submit(EMPLOYEE, id, version(EMPLOYEE, id));
+            expense.review(ADMIN, id, "APPROVE", "", version(EMPLOYEE, id));
+            assertEquals("APPROVED", expense.detail(EMPLOYEE, id).get("status"));
+        });
+    }
+
+    @Test
+    void expenseDatesAcceptTodayAndPastAndRejectFutureOnSaveAndSubmit() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seed();
+            long id = claim(EMPLOYEE);
+            var today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+            expense.save(EMPLOYEE, id, new ExpenseService.SaveRequest(List.of(
+                    new ExpenseService.ItemRequest(null, "OTHER", today, "测试地点", BigDecimal.TEN, null),
+                    new ExpenseService.ItemRequest(null, "OTHER", today.minusDays(1), "测试地点", BigDecimal.TEN, null))));
+            var future = today.plusDays(1);
+            assertEquals("费用日期不能晚于今天", assertThrows(IllegalArgumentException.class,
+                    () -> expense.save(EMPLOYEE, id, new ExpenseService.SaveRequest(List.of(
+                            new ExpenseService.ItemRequest(null, "OTHER", future, "测试地点", BigDecimal.TEN, null))))).getMessage());
+            db.update("UPDATE oa_expense_item SET expense_date=? WHERE claim_id=? AND expense_date=?", future, id, today);
+            assertEquals("费用日期不能晚于今天", assertThrows(IllegalArgumentException.class,
+                    () -> expense.submit(EMPLOYEE, id, version(EMPLOYEE, id))).getMessage());
+            assertEquals("DRAFT", expense.detail(EMPLOYEE, id).get("status"));
+            db.update("UPDATE oa_expense_item SET expense_date=? WHERE claim_id=? AND expense_date=?", today, id, future);
+            expense.submit(EMPLOYEE, id, version(EMPLOYEE, id));
+            assertEquals("PENDING", expense.detail(EMPLOYEE, id).get("status"));
+        });
     }
 
     @Test
