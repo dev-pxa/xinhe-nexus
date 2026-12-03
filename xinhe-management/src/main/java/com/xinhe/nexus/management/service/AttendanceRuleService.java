@@ -1,7 +1,5 @@
 package com.xinhe.nexus.management.service;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import java.time.Clock;
 import java.time.LocalDate;
@@ -17,6 +15,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 @Service
 public class AttendanceRuleService {
@@ -171,7 +171,7 @@ public class AttendanceRuleService {
     private void assertFrozenDatesUnchanged(Set<LocalDate> requested,Set<LocalDate> existing){LocalDate cutoff=LocalDate.now(clock);Set<LocalDate> requestedFrozen=requested.stream().filter(d->!d.isAfter(cutoff)).collect(java.util.stream.Collectors.toSet());Set<LocalDate> existingFrozen=existing.stream().filter(d->!d.isAfter(cutoff)).collect(java.util.stream.Collectors.toSet());if(!requestedFrozen.equals(existingFrozen))throw bad(cutoff+"及以前的考勤规则已冻结，不允许修改");}
     private Set<LocalDate> dateValues(String sql,Object...args){Set<LocalDate> out=new LinkedHashSet<>();for(Map<String,Object> row:db.queryForList(sql,args)){Object value=row.values().iterator().next();if(value instanceof java.sql.Date d)out.add(d.toLocalDate());else if(value instanceof LocalDate d)out.add(d);else out.add(LocalDate.parse(String.valueOf(value)));}return out;}
     private List<String> dates(String sql,Object...args){return db.queryForList(sql,String.class,args);}
-    private void log(ManagementUser u,long id,int rev,String action,Long target,Object detail){try{db.update("INSERT INTO oa_attendance_rule_change_log(rule_year_id,company_id,revision,action,target_user_id,detail_json,operator_user_id) VALUES(?,?,?,?,?,?,?)",id,u.companyId(),rev,action,target,json.writeValueAsString(detail),u.id());}catch(JsonProcessingException e){throw new IllegalStateException(e);}}
+    private void log(ManagementUser u,long id,int rev,String action,Long target,Object detail){try{db.update("INSERT INTO oa_attendance_rule_change_log(rule_year_id,company_id,revision,action,target_user_id,detail_json,operator_user_id) VALUES(?,?,?,?,?,?,?)",id,u.companyId(),rev,action,target,json.writeValueAsString(detail),u.id());}catch(JacksonException e){throw new IllegalStateException(e);}}
     private int num(Object v){if(v==null)return 0;if(v instanceof Boolean b)return b?1:0;return ((Number)v).intValue();}
     private ManagementException bad(String m){return new ManagementException(HttpStatus.BAD_REQUEST,m);}
     public record TimeInput(List<AttendanceTimeRules.Range> ranges) {}
