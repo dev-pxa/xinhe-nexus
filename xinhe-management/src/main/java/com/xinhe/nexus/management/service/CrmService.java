@@ -126,7 +126,7 @@ public class CrmService {
               FROM crm_customer_category child JOIN category_paths parent ON child.parent_id=parent.id
               WHERE child.company_id=? AND child.deleted_at IS NULL
             )
-            SELECT c.id,c.customer_no customerNo,c.customer_name customerName,c.phone,
+            SELECT c.id,c.version,c.customer_no customerNo,c.customer_name customerName,c.phone,
                    c.owner_user_id ownerUserId,ou.display_name ownerName,
                    CASE WHEN ou.status <> 'ENABLED' OR ou.deleted_at IS NOT NULL
                               OR ouc.status <> 'ENABLED' OR ouc.deleted_at IS NOT NULL
@@ -277,6 +277,12 @@ public class CrmService {
 
     @Transactional(readOnly = true)
     public Map<String, Object> planItems(PlanPeriod frequency, ManagementUser user, int year, int month, int page, int pageSize, Long ownerId) {
+        return planItems(frequency, user, year, month, page, pageSize, ownerId, null, null);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> planItems(PlanPeriod frequency, ManagementUser user, int year, int month,
+            int page, int pageSize, Long ownerId, LocalDate displayDay, Boolean completed) {
         access(user, "crm:plan:view");
         if (year < 1 || year > 9999 || month < 1 || month > 12) {
             throw new ManagementException(HttpStatus.BAD_REQUEST, "请选择有效的计划月份");
@@ -297,7 +303,7 @@ public class CrmService {
                 ? " AND source.$date <= ? AND (source.$date >= ? OR i.is_completed=0 OR i.completed_at >= ?)"
                 : " AND source.$date BETWEEN ? AND ?";
         String dataset = "WITH plan_items AS (SELECT i.id, " + PLAN_ITEM_NAME + """
-                 AS name, i.priority, i.is_completed AS completed,
+                 AS name, i.version, i.priority, i.is_completed AS completed,
                 """ + PLAN_ITEM_OWNERS + """
                  i.customer_id AS customerId,
                  collaborator.display_name AS collaboratorName,
@@ -322,11 +328,13 @@ public class CrmService {
         args.add(firstStart);
         args.add(lastDay);
         String fromPeriod = " FROM plan_items WHERE display_date BETWEEN ? AND ?";
+        if (displayDay != null) { fromPeriod += " AND display_date=?"; args.add(displayDay); }
+        if (completed != null) { fromPeriod += " AND completed=?"; args.add(completed); }
         Long total = db.queryForObject(dataset + "SELECT COUNT(*)" + fromPeriod, Long.class, args.toArray());
         args.add(limit);
         args.add((Math.max(page, 1) - 1L) * limit);
         var rows = db.queryForList(dataset + """
-                SELECT id, name, priority, completed, ownerId, assigneeUserId, ownerName, assignerName,
+                SELECT id, version, name, priority, completed, ownerId, assigneeUserId, ownerName, assignerName,
                     customerId, collaboratorName, customerName,
                     DATE_FORMAT(source_date,'%Y-%m-%d') AS planDate,
                     DATE_FORMAT(source_date,'%Y-%m-%d') AS sourceDate,
@@ -368,8 +376,7 @@ public class CrmService {
                 + planItemScope(user)), args.toArray());
         if (rows.isEmpty()) throw dailyItemMissing();
         var item = rows.getFirst();
-        boolean ownedAndCurrent = setPlanItemActions(user, item, currentStart);
-        item.put("canDelete", ownedAndCurrent && hasAccess(user, "crm:plan:delete"));
+        setPlanItemActions(user, item, currentStart);
         return item;
     }
 
@@ -404,7 +411,7 @@ public class CrmService {
         var args = new java.util.ArrayList<Object>(List.of(user.companyId(), user.id()));
         if (assigneeId != null) args.add(assigneeId);
         return db.queryForList("""
-                SELECT DISTINCT employee.id, employee.display_name AS name
+                SELECT DISTINCT employee.id, employee.display_name AS name, org.org_name AS department
                 FROM sys_user_company member
                 JOIN sys_user employee ON employee.id=member.user_id
                 JOIN sys_user_position staff ON staff.company_id=member.company_id AND staff.user_id=employee.id
@@ -441,6 +448,7 @@ public class CrmService {
         boolean ownsItem = ((Number) item.get("ownerId")).longValue() == user.id();
         boolean ownedAndCurrent = ownsItem && !LocalDate.parse((String) item.get("displayDate")).isBefore(currentStart);
         Number assignee = (Number) item.get("assigneeUserId");
+        item.put("canDelete", ownedAndCurrent && hasAccess(user, "crm:plan:delete"));
         item.put("canEdit", ownedAndCurrent && hasAccess(user, "crm:plan:edit"));
         item.put("canComplete", assignee != null
                 ? ownsItem || assignee.longValue() == user.id()
@@ -457,7 +465,7 @@ public class CrmService {
     public Map<String, Object> addPlanItem(PlanPeriod frequency, ManagementUser user, DailyPlanItemInput input) {
         access(user, "crm:plan:create");
         var values = dailyItemValues(user, input, null);
-        LocalDate date = frequency.start(LocalDate.now(clock));
+        LocalDate date = requestedDate(frequency, input.planDate(), frequency.start(LocalDate.now(clock)));
         long planId = ensurePlanItemHeader(frequency, user, user.id(), date);
         int order = db.query(frequency.sql("""
                 SELECT sort_order
@@ -485,17 +493,21 @@ public class CrmService {
         access(user, "crm:plan:edit");
         var item = lockEditablePlanItem(frequency, user, id);
         var values = dailyItemValues(user, input, item);
-        long planId = ((Number) item.get("planId")).longValue();
+        long oldPlan = ((Number) item.get("planId")).longValue();
+        LocalDate original = (LocalDate) item.get("planDate");
+        LocalDate date = requestedDate(frequency, input.planDate(), original);
+        long planId = original.equals(date) ? oldPlan : ensurePlanItemHeader(frequency, user, user.id(), date);
         int updated = db.update(frequency.sql("""
-                UPDATE $item SET plan_name=?,priority=?,content_html=?,content_text=?,
+                UPDATE $item SET $parent=?,plan_name=?,priority=?,content_html=?,content_text=?,
                     customer_id=?,collaborator_user_id=?,assignee_user_id=?,remark=?,version=version+1
                 WHERE company_id=? AND id=? AND version=? AND deleted_at IS NULL
-                """), values.name(), values.priority(), values.html(), values.text(), values.customerId(),
+                """), planId, values.name(), values.priority(), values.html(), values.text(), values.customerId(),
                 values.collaboratorId(), values.assigneeId(), values.remark(), user.companyId(), id, input.version());
         if (updated != 1) throw dailyItemConflict();
-        if (values.collaboratorId() != null && !Objects.equals(values.collaboratorId(), item.get("collaboratorId"))) {
-            ensurePlanItemHeader(frequency, user, values.collaboratorId(), (LocalDate) item.get("planDate"));
+        if (values.collaboratorId() != null && (oldPlan != planId || !Objects.equals(values.collaboratorId(), item.get("collaboratorId")))) {
+            ensurePlanItemHeader(frequency, user, values.collaboratorId(), date);
         }
+        if (oldPlan != planId) touchPlanItemHeader(frequency, user, oldPlan);
         touchPlanItemHeader(frequency, user, planId);
     }
 
@@ -521,6 +533,14 @@ public class CrmService {
                   WHERE p.company_id=source.company_id AND p.$date=source.$date AND p.deleted_at IS NULL
                     AND (p.id=source.id OR p.owner_user_id=i.collaborator_user_id) AND
                 """.formatted(user.id()) + planScope(user) + "))";
+    }
+
+    private LocalDate requestedDate(PlanPeriod period, LocalDate requested, LocalDate original) {
+        if (requested == null || requested.equals(original)) return original;
+        LocalDate today = LocalDate.now(clock);
+        if (period == PlanPeriod.WEEKLY || requested.isBefore(today))
+            throw new ManagementException(HttpStatus.BAD_REQUEST, "每日计划日期请选择今天或以后，每周计划归入本周");
+        return requested;
     }
 
     private long ensurePlanItemHeader(PlanPeriod frequency, ManagementUser user, long ownerId, LocalDate date) {
@@ -552,7 +572,7 @@ public class CrmService {
         args.add(id);
         String sql = """
                 SELECT source.id AS planId, source.owner_user_id AS ownerId, source.$date AS planDate,
-                    i.customer_id AS customerId, i.collaborator_user_id AS collaboratorId, i.assignee_user_id AS assigneeId,
+                    i.version, i.customer_id AS customerId, i.collaborator_user_id AS collaboratorId, i.assignee_user_id AS assigneeId,
                 """ + PLAN_ITEM_DISPLAY_DATE + " AS displayDate "
                 + PLAN_ITEM_SOURCE + PLAN_ITEM_CARRYOVER_POLICY
                 + " WHERE policy.id=" + frequency.policyId + " AND i.company_id=? AND i.id=? AND i.deleted_at IS NULL AND "
@@ -560,6 +580,7 @@ public class CrmService {
         var item = db.query(frequency.sql(sql), rs -> {
             if (!rs.next()) return null;
             var row = new java.util.HashMap<String, Object>();
+            row.put("version", rs.getInt("version"));
             row.put("planId", rs.getLong("planId"));
             row.put("ownerId", rs.getLong("ownerId"));
             row.put("planDate", rs.getObject("planDate", LocalDate.class));
@@ -638,7 +659,12 @@ public class CrmService {
 
     public record DailyPlanItemInput(String name, String priority, String contentHtml, Long customerId,
                                      Long collaboratorUserId, String remark, Integer version, Long assigneeUserId,
-                                     Boolean assignmentEnabled) {}
+                                     Boolean assignmentEnabled, LocalDate planDate) {
+        public DailyPlanItemInput(String name, String priority, String contentHtml, Long customerId, Long collaboratorUserId,
+                                  String remark, Integer version, Long assigneeUserId, Boolean assignmentEnabled) {
+            this(name, priority, contentHtml, customerId, collaboratorUserId, remark, version, assigneeUserId, assignmentEnabled, null);
+        }
+    }
     private record DailyItemValues(String name, String priority, String html, String text, Long customerId,
                                    Long collaboratorId, Long assigneeId, String remark) {}
     public List<Map<String,Object>> dailyPlanDraftItems(ManagementUser u) {
@@ -670,8 +696,16 @@ public class CrmService {
 
     @Transactional
     public void completePlanItem(PlanPeriod frequency, ManagementUser user, long itemId, boolean complete) {
+        completePlanItem(frequency, user, itemId, complete, null);
+    }
+
+    @Transactional
+    public void completePlanItem(PlanPeriod frequency, ManagementUser user, long itemId, boolean complete, Integer expectedVersion) {
         if (user.companyId() == null) throw new ManagementException(HttpStatus.FORBIDDEN, "账号未关联公司");
         var item = lockPlanItem(frequency, user, itemId);
+        if (expectedVersion != null && !expectedVersion.equals(item.get("version"))) {
+            throw new ManagementException(HttpStatus.CONFLICT, "计划已变化，请重新核对");
+        }
         Long assignee = (Long) item.get("assigneeId");
         if (assignee == null) {
             access(user, "crm:plan:complete");

@@ -341,14 +341,14 @@ public class ManagementSystemService {
         long companyId = resolveCompany(actor, requestedCompanyId);
         String search = keyword == null || keyword.isBlank() ? "%" : "%" + keyword.trim() + "%";
         return jdbcTemplate.queryForList("""
-                SELECT u.id, u.display_name AS displayName, u.phone, u.email,
+                SELECT u.id, u.user_type AS userType, u.display_name AS displayName, u.phone, u.email,
                        EXISTS(SELECT 1 FROM sys_user peer WHERE peer.phone=u.phone
                            AND peer.id<>u.id AND peer.deleted_at IS NULL) AS phoneLocked,
                        u.status, u.must_change_password AS mustChangePassword,
                        u.last_login_at AS lastLoginAt, u.version,
                        uc.company_id AS companyId, c.company_name AS companyName,
                        uc.is_company_admin AS companyAdmin,
-                       MAX(p.position_name) AS positionName
+                       MAX(p.position_name) AS positionName, GROUP_CONCAT(DISTINCT org.org_name ORDER BY org.org_name SEPARATOR '、') AS departmentName
                 FROM sys_user u
                 JOIN sys_user_company uc ON uc.user_id = u.id
                     AND uc.status = 'ENABLED' AND uc.deleted_at IS NULL
@@ -356,6 +356,7 @@ public class ManagementSystemService {
                 LEFT JOIN sys_user_position up ON up.user_id = u.id AND up.company_id = uc.company_id
                     AND up.status = 'ENABLED' AND up.deleted_at IS NULL
                 LEFT JOIN sys_position p ON p.id = up.position_id AND p.deleted_at IS NULL
+                LEFT JOIN sys_org_unit org ON org.company_id=uc.company_id AND org.id=p.org_unit_id AND org.deleted_at IS NULL
                 WHERE uc.company_id = ? AND u.deleted_at IS NULL
                   AND (u.display_name LIKE ? OR COALESCE(u.phone, '') LIKE ?)
                 GROUP BY u.id, u.display_name, u.phone, u.email, u.status,
@@ -568,13 +569,18 @@ public class ManagementSystemService {
      */
     @Transactional
     public void deleteUser(ManagementUser actor, long userId, Long requestedCompanyId) {
+        deleteUser(actor, userId, requestedCompanyId, null);
+    }
+
+    @Transactional
+    public void deleteUser(ManagementUser actor, long userId, Long requestedCompanyId, Integer expectedVersion) {
         requireManager(actor, "system:user:delete");
         long companyId = resolveCompany(actor, requestedCompanyId);
         if (actor.id() == userId) {
             throw badRequest("不能删除当前登录用户");
         }
         List<Map<String, Object>> targets = jdbcTemplate.queryForList("""
-                SELECT u.user_type AS userType, uc.is_company_admin AS companyAdmin
+                SELECT u.version, u.user_type AS userType, uc.is_company_admin AS companyAdmin
                 FROM sys_user u JOIN sys_user_company uc ON uc.user_id = u.id
                 WHERE u.id = ? AND uc.company_id = ? AND u.deleted_at IS NULL
                   AND uc.deleted_at IS NULL
@@ -584,6 +590,9 @@ public class ManagementSystemService {
             throw notFound("当前公司中不存在该有效用户");
         }
         Map<String, Object> target = targets.get(0);
+        if (expectedVersion != null && expectedVersion.intValue() != ((Number) target.get("version")).intValue()) {
+            throw new ManagementException(HttpStatus.CONFLICT, "用户资料已变化，请重新核对");
+        }
         if (!"COMPANY_USER".equals(target.get("userType"))) {
             throw badRequest("不能删除平台管理员账号");
         }
@@ -919,14 +928,15 @@ public class ManagementSystemService {
     }
 
     private void requireAnotherCompanyAdmin(long companyId, long excludedUserId) {
-        if (count("""
+        if (!hasOtherCompanyAdmin(companyId,excludedUserId)) throw badRequest("每家公司必须至少保留一个启用的公司管理员");
+    }
+    public boolean hasOtherCompanyAdmin(long companyId,long excludedUserId) {
+        return count("""
                 SELECT COUNT(*) FROM sys_user_company uc
                 JOIN sys_user u ON u.id = uc.user_id AND u.status = 'ENABLED' AND u.deleted_at IS NULL
                 WHERE uc.company_id = ? AND uc.user_id <> ? AND uc.is_company_admin = 1
                   AND uc.status = 'ENABLED' AND uc.deleted_at IS NULL
-                """, companyId, excludedUserId) == 0) {
-            throw badRequest("每家公司必须至少保留一个启用的公司管理员");
-        }
+                """, companyId, excludedUserId) > 0;
     }
 
     private void createRootOrganization(long companyId, String companyCode, String companyName, long actorId) {

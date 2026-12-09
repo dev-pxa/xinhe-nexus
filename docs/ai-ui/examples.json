@@ -1,0 +1,413 @@
+{
+  "chooseEmployee": {
+    "schemaVersion": 1,
+    "id": "m1",
+    "conversationId": "c1",
+    "taskId": "t-plan",
+    "runId": "r1",
+    "role": "assistant",
+    "revision": 1,
+    "createdAt": "2026-12-07T09:00:00+08:00",
+    "blocks": [
+      {
+        "id": "ask",
+        "type": "text",
+        "fallback": "找到两位张敏，请选择指派人。",
+        "text": "找到两位张敏，请选择指派人。"
+      },
+      {
+        "id": "pick",
+        "type": "group",
+        "fallback": "可指派员工",
+        "title": "可指派员工",
+        "children": [
+          {
+            "id": "employee",
+            "type": "form",
+            "fallback": "两位候选人：销售一部张敏、销售二部张敏",
+            "fields": [
+              {
+                "key": "assignee",
+                "kind": "select",
+                "label": "指派人",
+                "required": true,
+                "appearance": "rows",
+                "options": [
+                  {
+                    "value": "opt-A",
+                    "label": "张敏",
+                    "description": "销售一部"
+                  },
+                  {
+                    "value": "opt-B",
+                    "label": "张敏",
+                    "description": "销售二部"
+                  }
+                ]
+              }
+            ],
+            "values": {},
+            "selectActionId": "pick"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "pick",
+        "label": "选择员工",
+        "kind": "command",
+        "handle": "demo-pick",
+        "formIds": [
+          "employee"
+        ],
+        "style": "secondary"
+      }
+    ]
+  },
+  "submitChoice": {
+    "clientActionId": "request-pick",
+    "messageId": "m1",
+    "revision": 1,
+    "actionId": "pick",
+    "handle": "demo-pick",
+    "inputs": {
+      "employee": {
+        "assignee": "opt-A"
+      }
+    }
+  },
+  "confirmPlan": {
+    "schemaVersion": 1,
+    "id": "m2",
+    "conversationId": "c1",
+    "taskId": "t-plan",
+    "runId": "r2",
+    "role": "assistant",
+    "revision": 1,
+    "createdAt": "2026-12-07T09:00:00+08:00",
+    "blocks": [
+      {
+        "id": "review",
+        "type": "text",
+        "fallback": "请核对计划和指派人。",
+        "text": "请核对计划和指派人。"
+      },
+      {
+        "id": "card",
+        "type": "group",
+        "fallback": "确认创建每日计划",
+        "title": "确认创建每日计划",
+        "children": [
+          {
+            "id": "summary",
+            "type": "facts",
+            "fallback": "名称 回访星河科技，指派人 张敏 · 销售一部",
+            "items": [
+              {
+                "label": "名称",
+                "value": "回访星河科技"
+              },
+              {
+                "label": "指派人",
+                "value": "张敏 · 销售一部"
+              }
+            ]
+          },
+          {
+            "id": "buttons",
+            "type": "actions",
+            "fallback": "可在对话中继续办理",
+            "actionIds": [
+              "confirm",
+              "edit",
+              "cancel"
+            ]
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "confirm",
+        "label": "确认创建",
+        "kind": "command",
+        "handle": "demo-confirm",
+        "formIds": [],
+        "style": "primary"
+      },
+      {
+        "id": "edit",
+        "label": "修改",
+        "kind": "command",
+        "handle": "demo-edit",
+        "formIds": [],
+        "style": "secondary"
+      },
+      {
+        "id": "cancel",
+        "label": "取消",
+        "kind": "command",
+        "handle": "demo-cancel",
+        "formIds": [],
+        "style": "secondary"
+      }
+    ]
+  },
+  "submitConfirmation": {
+    "clientActionId": "request-confirm",
+    "messageId": "m2",
+    "revision": 1,
+    "actionId": "confirm",
+    "handle": "demo-confirm",
+    "inputs": {}
+  },
+  "receipt": {
+    "schemaVersion": 1,
+    "id": "m3",
+    "conversationId": "c1",
+    "taskId": "t-plan",
+    "runId": "r3",
+    "role": "assistant",
+    "revision": 1,
+    "createdAt": "2026-12-07T09:00:00+08:00",
+    "blocks": [
+      {
+        "id": "result",
+        "type": "group",
+        "fallback": "每日计划",
+        "title": "每日计划",
+        "children": [
+          {
+            "id": "state",
+            "type": "status",
+            "fallback": "已创建",
+            "title": "已创建",
+            "tone": "success"
+          },
+          {
+            "id": "summary",
+            "type": "facts",
+            "fallback": "计划名称 回访星河科技，指派人 张敏 · 销售一部，编号 JH-20261207-018",
+            "items": [
+              {
+                "label": "计划名称",
+                "value": "回访星河科技"
+              },
+              {
+                "label": "指派人",
+                "value": "张敏 · 销售一部"
+              },
+              {
+                "label": "编号",
+                "value": "JH-20261207-018"
+              }
+            ]
+          },
+          {
+            "id": "buttons",
+            "type": "actions",
+            "fallback": "可在对话中继续办理",
+            "actionIds": [
+              "view",
+              "change"
+            ]
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "view",
+        "kind": "navigate",
+        "label": "查看详情",
+        "routeKey": "dailyPlan.item",
+        "params": {
+          "id": "318"
+        }
+      },
+      {
+        "id": "change",
+        "label": "继续修改",
+        "kind": "command",
+        "handle": "demo-change",
+        "formIds": [],
+        "style": "secondary"
+      }
+    ]
+  },
+  "mixed": {
+    "schemaVersion": 1,
+    "id": "m4",
+    "conversationId": "c1",
+    "taskId": "t-crm",
+    "runId": "r4",
+    "role": "assistant",
+    "revision": 1,
+    "createdAt": "2026-12-07T09:00:00+08:00",
+    "blocks": [
+      {
+        "id": "intro",
+        "type": "text",
+        "fallback": "找到一条名称相近的客户。若要新建，请补充下方资料。",
+        "text": "找到一条名称相近的客户。若要新建，请补充下方资料。"
+      },
+      {
+        "id": "recent",
+        "type": "records",
+        "fallback": "1 条匹配记录：星河科技（上海）",
+        "columns": [
+          {
+            "key": "name",
+            "label": "客户名称"
+          },
+          {
+            "key": "city",
+            "label": "城市"
+          }
+        ],
+        "rows": [
+          {
+            "id": "row1",
+            "cells": {
+              "name": "星河科技（上海）",
+              "city": "上海"
+            },
+            "details": [
+              {
+                "label": "客户编号",
+                "value": "KH-0018"
+              }
+            ]
+          }
+        ],
+        "emptyText": "暂无相似客户"
+      },
+      {
+        "id": "new",
+        "type": "group",
+        "fallback": "新增客户 · 星河科技",
+        "title": "新增客户 · 星河科技",
+        "children": [
+          {
+            "id": "profile",
+            "type": "form",
+            "fallback": "可在对话中补充电话、地址、来源、客户分类",
+            "fields": [
+              {
+                "key": "phone",
+                "kind": "tel",
+                "label": "联系电话",
+                "required": true
+              },
+              {
+                "key": "address",
+                "kind": "text",
+                "label": "详细地址",
+                "required": true
+              },
+              {
+                "key": "source",
+                "kind": "select",
+                "label": "来源",
+                "required": true,
+                "options": [
+                  {
+                    "value": "ref",
+                    "label": "转介绍"
+                  }
+                ]
+              },
+              {
+                "key": "category",
+                "kind": "select",
+                "label": "客户分类",
+                "required": true,
+                "appearance": "chips",
+                "options": [
+                  {
+                    "value": "a",
+                    "label": "企业客户"
+                  },
+                  {
+                    "value": "b",
+                    "label": "经销商"
+                  }
+                ]
+              }
+            ],
+            "values": {
+              "source": "ref"
+            },
+            "errors": {
+              "phone": "请填写联系电话"
+            }
+          },
+          {
+            "id": "buttons",
+            "type": "actions",
+            "fallback": "可在对话中继续办理",
+            "actionIds": [
+              "save",
+              "abandon"
+            ]
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "save",
+        "label": "提交资料",
+        "kind": "command",
+        "handle": "demo-save",
+        "formIds": [
+          "profile"
+        ],
+        "style": "primary"
+      },
+      {
+        "id": "abandon",
+        "label": "取消",
+        "kind": "command",
+        "handle": "demo-abandon",
+        "formIds": [],
+        "style": "secondary"
+      }
+    ]
+  },
+  "submitForm": {
+    "clientActionId": "request-save",
+    "messageId": "m4",
+    "revision": 1,
+    "actionId": "save",
+    "handle": "demo-save",
+    "inputs": {
+      "profile": {
+        "phone": "021-55550123",
+        "address": "示例路18号",
+        "source": "ref",
+        "category": "a"
+      }
+    }
+  },
+  "plain": {
+    "schemaVersion": 1,
+    "id": "m5",
+    "conversationId": "c1",
+    "taskId": "t-help",
+    "runId": "r5",
+    "role": "assistant",
+    "revision": 1,
+    "createdAt": "2026-12-07T09:00:00+08:00",
+    "blocks": [
+      {
+        "id": "answer",
+        "type": "text",
+        "fallback": "可以在工作台输入“查看我今天的待办”。",
+        "text": "可以在工作台输入“查看我今天的待办”。"
+      }
+    ],
+    "actions": []
+  }
+}

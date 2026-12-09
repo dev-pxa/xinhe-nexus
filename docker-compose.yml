@@ -55,6 +55,7 @@ services:
         condition: service_healthy
     environment:
       SERVER_PORT: 18081
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-xinhe_nexus}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
       SPRING_DATASOURCE_USERNAME: root
       SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}

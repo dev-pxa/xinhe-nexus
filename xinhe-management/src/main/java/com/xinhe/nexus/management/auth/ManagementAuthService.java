@@ -188,6 +188,15 @@ public class ManagementAuthService {
 
     public ManagementUser currentUser(HttpServletRequest request) {
         String token = resolveToken(request);
+        if ("/api/ai/mcp".equals(request.getRequestURI()) && request.getHeader("X-Xinhe-Mcp-Grant") != null) {
+            String grant = redisTemplate.opsForValue().getAndDelete("xinhe:mcp:grant:" + request.getHeader("X-Xinhe-Mcp-Grant"));
+            if (grant == null) return null;
+            String[] fields = grant.split("\n", -1);
+            if (fields.length != 4 || !fields[1].equals(request.getHeader("X-Xinhe-Account"))) return null;
+            token = fields[0];
+            request.setAttribute("mcpScope", fields[2]);
+            request.setAttribute("mcpTask", fields[3]);
+        }
         if (token == null || token.isBlank()) {
             return null;
         }
@@ -198,6 +207,14 @@ public class ManagementAuthService {
         ManagementUser user = restoreSession(session);
         if (user == null) redisTemplate.delete(AuthConstants.SESSION_KEY_PREFIX + token);
         return user;
+    }
+
+    /** Redeemable only at the local MCP endpoint for one method/tool and one task. */
+    public String issueMcpGrant(String sessionToken, String account, String scope, String task) {
+        String grant = UUID.randomUUID().toString();
+        redisTemplate.opsForValue().set("xinhe:mcp:grant:" + grant,
+                String.join("\n", sessionToken, account, scope, task), Duration.ofSeconds(25));
+        return grant;
     }
 
     private ManagementUser restoreSession(String session) {

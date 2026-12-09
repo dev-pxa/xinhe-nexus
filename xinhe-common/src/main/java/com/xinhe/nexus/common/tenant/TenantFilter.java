@@ -26,6 +26,7 @@ public class TenantFilter extends OncePerRequestFilter {
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI();
         return path.startsWith("/api/auth/")
+                || path.startsWith("/api/ai/") || path.startsWith("/api/platform/ai/")
                 || path.startsWith("/api/system/")
                 || path.startsWith("/api/oa/")
                 || path.equals("/api/approval-center/tasks") || path.startsWith("/api/approval-center/tasks/")

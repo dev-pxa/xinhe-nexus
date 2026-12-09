@@ -53,7 +53,11 @@ public class ManagementAuthFilter extends OncePerRequestFilter {
         }
         String accountContext = request.getHeader("X-Xinhe-Account");
         String activeContext = ManagementAuthService.accountContext(currentUser);
-        if (accountContext != null && !accountContext.equals(activeContext)) {
+        String path = request.getRequestURI();
+        boolean assistantMutation = (path.startsWith("/api/ai/") || path.startsWith("/api/platform/ai/"))
+                && !"/api/ai/mcp".equals(path)
+                && ("POST".equals(request.getMethod()) || "PUT".equals(request.getMethod()));
+        if ((assistantMutation || accountContext != null) && !activeContext.equals(accountContext)) {
             response.setStatus(HttpServletResponse.SC_CONFLICT);
             response.setCharacterEncoding("UTF-8");
             response.setContentType(MediaType.APPLICATION_JSON_VALUE + ";charset=UTF-8");
