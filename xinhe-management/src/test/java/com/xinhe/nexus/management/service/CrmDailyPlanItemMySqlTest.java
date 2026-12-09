@@ -170,6 +170,50 @@ class CrmDailyPlanItemMySqlTest {
     }
 
     @Test
+    void departmentManagerWithPlanViewCanReadNewDailyAndWeeklyPlansInTheirDepartment() {
+        transaction.executeWithoutResult(tx -> {
+            tx.setRollbackOnly();
+            seed();
+            db.update("""
+                    INSERT INTO sys_org_unit(id,company_id,org_code,org_name,org_path,org_level)
+                    VALUES (39010,?,'PLAN_TEAM','计划部门','/39010/',1),
+                           (39011,?,'PLAN_OTHER','其他部门','/39011/',1)
+                    """, COMPANY, COMPANY);
+            db.update("""
+                    INSERT INTO sys_position(id,company_id,org_unit_id,position_code,position_name)
+                    VALUES (39020,?,39010,'PLAN_MANAGER','部门负责人'),
+                           (39021,?,39010,'PLAN_STAFF','部门员工'),
+                           (39022,?,39011,'PLAN_OTHER_STAFF','其他部门员工')
+                    """, COMPANY, COMPANY, COMPANY);
+            db.update("UPDATE sys_org_unit SET manager_position_id=39020 WHERE company_id=? AND id=39010", COMPANY);
+            db.update("""
+                    INSERT INTO sys_user_position(company_id,user_id,position_id)
+                    VALUES (?,39003,39020),(?,39001,39021),(?,39002,39022)
+                    """, COMPANY, COMPANY, COMPANY);
+            var current = serviceAt(LocalDate.of(2026, 12, 10));
+            for (var period : PlanPeriod.values()) {
+                long memberPlanId = id(current.addPlanItem(period, OWNER,
+                        input("部门成员计划", null, "<p>成员计划正文</p>", null, null)));
+                long otherPlanId = id(current.addPlanItem(period, COLLABORATOR,
+                        input("其他部门计划", null, null, null, null)));
+
+                var list = current.planItems(period, OTHER, 2026, 12, 1, 20, OWNER.id());
+                assertEquals(1L, list.get("total"));
+                assertEquals(1L, current.planItems(period, OTHER, 2026, 12, 1, 20, null).get("total"));
+                var detail = current.planItem(period, OTHER, memberPlanId);
+                assertEquals("<p>成员计划正文</p>", detail.get("contentHtml"));
+                assertEquals(false, detail.get("canEdit"));
+                assertEquals(false, detail.get("canDelete"));
+                assertEquals(false, detail.get("canComplete"));
+                assertEquals(HttpStatus.NOT_FOUND, assertThrows(ManagementException.class,
+                        () -> current.planItem(period, OTHER, otherPlanId)).status());
+                assertEquals(HttpStatus.NOT_FOUND, assertThrows(ManagementException.class,
+                        () -> current.planItem(period, COLLABORATOR, memberPlanId)).status());
+            }
+        });
+    }
+
+    @Test
     void managerSeesScopedOwnersAndItemsAreSortedBeforePagination() {
         transaction.executeWithoutResult(tx -> {
             tx.setRollbackOnly();
