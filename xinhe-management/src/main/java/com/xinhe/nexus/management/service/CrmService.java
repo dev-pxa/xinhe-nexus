@@ -390,11 +390,11 @@ public class CrmService {
         boolean manages = Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM sys_org_unit managed
                     WHERE managed.company_id=? AND managed.status='ENABLED' AND managed.deleted_at IS NULL AND
-                """ + managesDailyPlanOrg(user) + ")", Boolean.class, user.companyId()));
+                """ + managesPlanOrg(user) + ")", Boolean.class, user.companyId()));
         return Map.of("canAssign", manages, "employees", manages ? dailyPlanAssignees(user, null) : List.of());
     }
 
-    private String managesDailyPlanOrg(ManagementUser user) {
+    private String managesPlanOrg(ManagementUser user) {
         return """
                 (managed.manager_user_id=%1$d OR EXISTS (
                     SELECT 1 FROM sys_user_position manager
@@ -440,7 +440,7 @@ public class CrmService {
                         WHERE direct.company_id=member.company_id AND direct.user_id=employee.id
                           AND direct.permission_id=permission.id))))
                   AND
-                """ + managesDailyPlanOrg(user) + (assigneeId == null ? "" : " AND employee.id=?")
+                """ + managesPlanOrg(user) + (assigneeId == null ? "" : " AND employee.id=?")
                 + " ORDER BY employee.display_name,employee.id", args.toArray());
     }
 
@@ -917,11 +917,16 @@ public class CrmService {
         // 离任部门负责人继续凭旧岗位查看团队客户。
         return "(c.owner_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position op JOIN sys_position opos ON opos.id=op.position_id JOIN sys_org_unit emporg ON emporg.id=opos.org_unit_id JOIN sys_org_unit mgrorg ON mgrorg.company_id=emporg.company_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%') WHERE op.company_id=c.company_id AND op.user_id=c.owner_user_id AND op.deleted_at IS NULL AND (mgrorg.manager_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position mp WHERE mp.company_id=mgrorg.company_id AND mp.user_id="+u.id()+" AND mp.position_id=mgrorg.manager_position_id AND mp.status='ENABLED' AND mp.deleted_at IS NULL))))";
     }
-    private String planScope(ManagementUser u){
-        if(!team(u,"crm:plan:team-view"))return "p.owner_user_id="+u.id();
-        // 日计划创建时已保存归属组织快照，不再依赖归属人的当前岗位关系；离职后仍能
-        // 按原组织归属查看历史计划。查看者本人仍必须在组织负责人岗位上保持有效。
-        return "(p.owner_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_org_unit mgrorg WHERE mgrorg.company_id=p.company_id AND p.owner_org_id IS NOT NULL AND EXISTS(SELECT 1 FROM sys_org_unit emporg WHERE emporg.company_id=p.company_id AND emporg.id=p.owner_org_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%')) AND (mgrorg.manager_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position mp WHERE mp.company_id=mgrorg.company_id AND mp.user_id="+u.id()+" AND mp.position_id=mgrorg.manager_position_id AND mp.status='ENABLED' AND mp.deleted_at IS NULL))))";
+    private String planScope(ManagementUser user) {
+        // 负责人范围与计划指派使用同一组织关系，历史计划仍按创建时记录的归属组织查询。
+        return "(p.owner_user_id=" + user.id() + """
+                 OR EXISTS (
+                    SELECT 1 FROM sys_org_unit owner_org
+                    JOIN sys_org_unit managed ON managed.company_id=owner_org.company_id
+                        AND owner_org.org_path LIKE CONCAT(managed.org_path, '%')
+                    WHERE owner_org.company_id=p.company_id AND owner_org.id=p.owner_org_id
+                        AND managed.status='ENABLED' AND managed.deleted_at IS NULL AND
+                """ + managesPlanOrg(user) + "))";
     }
     private boolean team(ManagementUser u,String permission){return u.permissions().contains("*")||u.roles().contains("COMPANY_ADMIN")||u.permissions().contains(permission);}
     private boolean hasAccess(ManagementUser u, String permission) {
