@@ -16,11 +16,12 @@ MODE="partial"
 SHOW_LOGS="false"
 STATUS_ONLY="false"
 
-SCP_CMD=(scp -P "$SSH_PORT")
-SSH_CMD=(ssh -p "$SSH_PORT")
+SSH_OPTIONS=(-o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+SCP_CMD=(scp -P "$SSH_PORT" "${SSH_OPTIONS[@]}")
+SSH_CMD=(ssh -p "$SSH_PORT" "${SSH_OPTIONS[@]}")
 if [[ -n "$SSH_KEY_PATH" ]]; then
-  SCP_CMD=(scp -i "$SSH_KEY_PATH" -P "$SSH_PORT")
-  SSH_CMD=(ssh -i "$SSH_KEY_PATH" -p "$SSH_PORT")
+  SCP_CMD=(scp -i "$SSH_KEY_PATH" -P "$SSH_PORT" "${SSH_OPTIONS[@]}")
+  SSH_CMD=(ssh -i "$SSH_KEY_PATH" -p "$SSH_PORT" "${SSH_OPTIONS[@]}")
 fi
 
 usage() {
@@ -81,6 +82,8 @@ tar \
   --exclude='.git' \
   --exclude='.github' \
   --exclude='.codex' \
+  --exclude='./docs/images/ai-workbench-round1/*.png' \
+  --exclude='./docs/images/ai-workbench-round2/*.png' \
   --exclude='.idea' \
   --exclude='.DS_Store' \
   --exclude='.env' \
@@ -93,9 +96,26 @@ tar \
 cleanup() { rm -f "$LOCAL_ARCHIVE"; }
 trap cleanup EXIT
 
-echo "Uploading release to ${SSH_USER}@${SSH_HOST}:${DEPLOY_PATH}..."
-"${SCP_CMD[@]}" "$LOCAL_ARCHIVE" "${SSH_USER}@${SSH_HOST}:${REMOTE_ARCHIVE}"
-"${SCP_CMD[@]}" .env "${SSH_USER}@${SSH_HOST}:${REMOTE_ENV_FILE}"
+echo "Backend archive size: $(du -h "$LOCAL_ARCHIVE" | awk '{print $1}')"
+upload_file() {
+  local label="$1" source_path="$2" target_path="$3" attempt
+  local -a cmd=("${SCP_CMD[@]}")
+  if command -v timeout >/dev/null 2>&1; then
+    cmd=(timeout -k 10s 300s "${cmd[@]}")
+  fi
+  for attempt in 1 2 3; do
+    echo "Uploading $label (attempt $attempt/3)..."
+    if "${cmd[@]}" "$source_path" "${SSH_USER}@${SSH_HOST}:$target_path"; then
+      echo "Uploaded $label."
+      return 0
+    fi
+    if [[ "$attempt" != 3 ]]; then sleep 10; fi
+  done
+  echo "Upload failed: $label" >&2
+  return 1
+}
+upload_file "backend archive" "$LOCAL_ARCHIVE" "$REMOTE_ARCHIVE"
+upload_file "environment file" .env "$REMOTE_ENV_FILE"
 
 echo "Deploying backend services..."
 "${SSH_CMD[@]}" "${SSH_USER}@${SSH_HOST}" \
