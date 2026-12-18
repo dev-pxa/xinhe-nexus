@@ -56,7 +56,7 @@ public class ManagementAuthFilter extends OncePerRequestFilter {
         String path = request.getRequestURI();
         boolean assistantMutation = (path.startsWith("/api/ai/") || path.startsWith("/api/platform/ai/"))
                 && !"/api/ai/mcp".equals(path)
-                && ("POST".equals(request.getMethod()) || "PUT".equals(request.getMethod()));
+                && !java.util.Set.of("GET", "HEAD", "OPTIONS").contains(request.getMethod());
         if ((assistantMutation || accountContext != null) && !activeContext.equals(accountContext)) {
             response.setStatus(HttpServletResponse.SC_CONFLICT);
             response.setCharacterEncoding("UTF-8");

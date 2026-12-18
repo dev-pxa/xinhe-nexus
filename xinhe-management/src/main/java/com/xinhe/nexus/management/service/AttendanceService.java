@@ -17,6 +17,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AttendanceService {
+    public static final class PendingCorrection extends ManagementException {
+        public PendingCorrection(){ super(HttpStatus.BAD_REQUEST,"该日期已有待审批的补打卡申请"); }
+    }
     private static final ZoneId SYSTEM_ZONE = ZoneId.of("Asia/Shanghai");
 
     private final JdbcTemplate jdbcTemplate;
@@ -266,7 +269,7 @@ public class AttendanceService {
         LocalDateTime time=parsePunchTime(input.requestedPunchTime()); long approver=directManager(user);
         validateLocation(input, false);
         Integer duplicate=jdbcTemplate.queryForObject("SELECT COUNT(*) FROM oa_attendance_correction_request WHERE company_id=? AND user_id=? AND attendance_date=? AND status='PENDING'",Integer.class,user.companyId(),user.id(),time.toLocalDate());
-        if(duplicate!=null&&duplicate>0)throw bad("该日期已有待审批的补打卡申请");
+        if(duplicate!=null&&duplicate>0)throw new PendingCorrection();
         try {
             var key = new org.springframework.jdbc.support.GeneratedKeyHolder();
             jdbcTemplate.update(connection -> {
@@ -277,7 +280,7 @@ public class AttendanceService {
             }, key);
             events.publishEvent(new ApprovalReminder(user.companyId(), Kind.CORRECTION, key.getKey().longValue(), "PENDING", ApprovalReminder.Trigger.AUTOMATIC));
         } catch (org.springframework.dao.DuplicateKeyException exception) {
-            throw bad("该日期已有待审批的补打卡申请");
+            throw new PendingCorrection();
         }
         return jdbcTemplate.queryForList("SELECT id,attendance_date attendanceDate,punch_type punchType,requested_punch_time requestedPunchTime,latitude,longitude,location_address locationAddress,status,reason FROM oa_attendance_correction_request WHERE company_id=? AND user_id=? ORDER BY id DESC",user.companyId(),user.id());
     }

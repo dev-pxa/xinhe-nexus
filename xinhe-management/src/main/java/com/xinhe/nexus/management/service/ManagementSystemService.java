@@ -337,6 +337,69 @@ public class ManagementSystemService {
         audit(actor, companyId, "POSITION", "DELETE", id);
     }
 
+    /**
+     * Bind an assistant review to the live employee, their membership, and the proposed job.
+     * A position change increments auth_version but does not increment sys_user.version.
+     * Lock the same rows again inside the conversation write transaction.
+     */
+    public String staffReview(ManagementUser actor, Long employee, Long position, Long department,
+                              boolean lock) {
+        long company = resolveCompany(actor, actor.companyId());
+        String suffix = lock ? " FOR UPDATE" : "";
+        StringBuilder state = new StringBuilder();
+        if (employee != null) {
+            if (employee == actor.id()) throw badRequest("请由其他管理员办理本人的账号或岗位变更");
+            var members = jdbcTemplate.queryForList("""
+                    SELECT u.version,u.auth_version,u.status,uc.id,uc.is_company_admin,up.position_id
+                    FROM sys_user u JOIN sys_user_company uc ON uc.user_id=u.id AND uc.company_id=?
+                    LEFT JOIN sys_user_position up ON up.company_id=uc.company_id AND up.user_id=u.id
+                        AND up.status='ENABLED' AND up.deleted_at IS NULL
+                    WHERE u.id=? AND u.user_type='COMPANY_USER' AND u.deleted_at IS NULL
+                        AND uc.status='ENABLED' AND uc.deleted_at IS NULL
+                    """ + suffix, company, employee);
+            if (members.size()!=1 || userCompany(employee)!=company) throw badRequest("员工已不在当前公司，请重新选择");
+            var member = members.getFirst();
+            if (Boolean.TRUE.equals(member.get("is_company_admin")) || "1".equals(String.valueOf(member.get("is_company_admin"))))
+                throw badRequest("不支持通过助手变更公司管理员账号");
+            state.append(employee).append(member);
+        }
+        if (position!=null) {
+            var jobs = jdbcTemplate.queryForList("""
+                    SELECT p.version,p.org_unit_id,o.version AS orgVersion,o.org_path,o.manager_position_id
+                    FROM sys_position p JOIN sys_org_unit o ON p.org_unit_id=o.id AND o.company_id=p.company_id
+                    WHERE p.id=? AND p.company_id=? AND p.status='ENABLED' AND p.deleted_at IS NULL
+                      AND o.status='ENABLED' AND o.deleted_at IS NULL
+                    """ + suffix,position,company);
+            if(jobs.size()!=1) throw badRequest("岗位或所属部门已不可用，请重新选择");
+            var job=jobs.getFirst();
+            var parents = jdbcTemplate.queryForList("""
+                    SELECT id,status,version FROM sys_org_unit
+                    WHERE company_id=? AND ? LIKE CONCAT(org_path,'%') AND deleted_at IS NULL ORDER BY id
+                    """ + suffix, company,job.get("org_path"));
+            if(parents.stream().anyMatch(o->!"ENABLED".equals(o.get("status"))))
+                throw badRequest("上级部门已停用，请重新选择岗位");
+            var permissions=jdbcTemplate.queryForList("""
+                    SELECT pp.permission_id,p.permission_code,p.status FROM sys_position_permission pp
+                    JOIN sys_permission p ON p.id=pp.permission_id AND p.deleted_at IS NULL
+                    WHERE pp.company_id=? AND pp.position_id=? ORDER BY pp.permission_id
+                    """ + suffix,company,position);
+            if(!actor.roles().contains("COMPANY_ADMIN") && !actor.permissions().contains("*") &&
+                (position.equals(asNullableLong(job.get("manager_position_id"))) ||
+                 permissions.stream().anyMatch(r->!actor.permissions().contains(r.get("permission_code")))))
+                throw new ManagementException(HttpStatus.FORBIDDEN,"不能授予超出本人权限范围的岗位");
+            state.append(position).append(job).append(parents).append(permissions);
+        }
+        if (department!=null) {
+            var rows = jdbcTemplate.queryForList("""
+                    SELECT id,version,manager_user_id,manager_position_id FROM sys_org_unit
+                    WHERE company_id=? AND id=? AND status='ENABLED' AND deleted_at IS NULL
+                    """ + suffix,company,department);
+            if(rows.size()!=1) throw badRequest("部门已不可用，请重新查询");
+            state.append(rows);
+        }
+        return UUID.nameUUIDFromBytes(state.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
     public List<Map<String, Object>> listUsers(ManagementUser actor, Long requestedCompanyId, String keyword) {
         long companyId = resolveCompany(actor, requestedCompanyId);
         String search = keyword == null || keyword.isBlank() ? "%" : "%" + keyword.trim() + "%";
@@ -348,6 +411,7 @@ public class ManagementSystemService {
                        u.last_login_at AS lastLoginAt, u.version,
                        uc.company_id AS companyId, c.company_name AS companyName,
                        uc.is_company_admin AS companyAdmin,
+                       MAX(p.id) AS positionId, MAX(p.org_unit_id) AS orgUnitId,
                        MAX(p.position_name) AS positionName, GROUP_CONCAT(DISTINCT org.org_name ORDER BY org.org_name SEPARATOR '、') AS departmentName
                 FROM sys_user u
                 JOIN sys_user_company uc ON uc.user_id = u.id

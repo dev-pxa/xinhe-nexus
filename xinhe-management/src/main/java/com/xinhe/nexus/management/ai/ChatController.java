@@ -54,6 +54,32 @@ class ChatController {
         return ApiResponse.success(chat.send(u, id, input, new QwenAgent.Session(request, u)));
     }
 
+    @PutMapping("/conversations/{id}/draft")
+    ApiResponse<?> autosave(
+            @RequestAttribute("currentUser") ManagementUser user,
+            @PathVariable String id,
+            @RequestBody DraftStore.Patch patch) {
+        return ApiResponse.success(chat.autosave(user, id, patch));
+    }
+
+    @GetMapping("/conversations/{id}/actions/{key}")
+    ApiResponse<?> actionResult(
+            @RequestAttribute("currentUser") ManagementUser user,
+            @PathVariable String id,
+            @PathVariable String key) {
+        return ApiResponse.success(chat.actionResult(user, id, key));
+    }
+
+    @PostMapping("/conversations/{id}/actions/{key}/recheck")
+    ApiResponse<?> recheck(
+            @RequestAttribute("currentUser") ManagementUser user,
+            @PathVariable String id,
+            @PathVariable String key,
+            @RequestBody Map<String, String> request) {
+        chat.recheck(user, id, key, request.get("messageId"));
+        return ApiResponse.success(Map.of("checked", true));
+    }
+
     @PostMapping("/tasks/{id}/actions")
     ApiResponse<?> act(
             @RequestAttribute("currentUser") ManagementUser u,
@@ -84,7 +110,7 @@ class ChatController {
                     try {
                         stream.send(SseEmitter.event().comment("connected").reconnectTime(1000));
                         int shown = (int) Math.min(Integer.MAX_VALUE, Math.max(0, last - 1));
-                        String stage = "";
+                        AiView.Progress stage = null;
                         for (int i = 0; i < 68; i++) {
                             var r = chat.run(u, id, false);
                             if (!"running".equals(r.get("outcome"))) {
@@ -123,8 +149,8 @@ class ChatController {
                                                                 r.get("taskId"))));
                                 break;
                             }
-                            String current = chat.stage(id);
-                            if (!current.isBlank() && !current.equals(stage)) {
+                            AiView.Progress current = chat.stage(id);
+                            if (current != null && !current.equals(stage)) {
                                 stage = current;
                                 stream.send(
                                         SseEmitter.event()
@@ -137,7 +163,9 @@ class ChatController {
                                                                 "type",
                                                                 "run.progress",
                                                                 "label",
-                                                                stage)));
+                                                                stage.label(),
+                                                                "phase",
+                                                                stage.phase())));
                             }
                             String partial = chat.partial(id);
                             if (partial.length() > shown) {

@@ -22,6 +22,7 @@ final class TargetLookup {
 
     static Map<String, String> businessArgs(Map<String, String> source) {
         var out = new LinkedHashMap<>(source);
+        out.remove("_staffReview");
         for (String key :
                 List.of(
                         "targetName",
@@ -29,7 +30,9 @@ final class TargetLookup {
                         "targetMode",
                         "targetStatus",
                         "targetDepartment",
-                        "targetMine")) out.remove(key);
+                        "targetMine",
+                        "targetActivity",
+                        "excludeCustomer")) out.remove(key);
         return out;
     }
 
@@ -41,6 +44,16 @@ final class TargetLookup {
 
     static String entity(String tool) {
         return tool.startsWith("plan_") ? "计划项" : tool.startsWith("user_") ? "员工" : "客户";
+    }
+
+    // Clues may only narrow the deletion set. Never use them to select new targets.
+    static boolean customerRelated(Map<String, Object> row) {
+        if (row.get("customerId") != null
+                || !Objects.toString(row.get("customerName"), "").isBlank()) return true;
+        return List.of("name", "planName", "contentText", "contentHtml", "content", "remark", "description")
+                .stream()
+                .map(k -> Objects.toString(row.get(k), ""))
+                .anyMatch(v -> v.matches("(?s).*(客户|顾客|业主|报价|回访|跟进|客诉|拜访|回款|尾款|询价|售后).*"));
     }
 
     static boolean scopedToNewSet(String text) {
@@ -62,6 +75,44 @@ final class TargetLookup {
                 .contains(name);
     }
 
+    // Resolve one ordinal against the immediately preceding page, never against a
+    // reordered query or a previous topic. The business tool reloads the chosen row.
+    static boolean bindOrdinal(
+            String tool,
+            Map<String, String> args,
+            String text,
+            List<org.springframework.ai.chat.messages.Message> history) {
+        var m = Pattern.compile("第([一二两三四五六七八九十]|[1-9][0-9]?)(?:个|条|位|项|家|的|行|名)").matcher(text);
+        if (!m.find()) return false;
+        String index = m.group(1);
+        args.remove("targetName");
+        args.put("targetMode", "choose");
+        if (m.find()
+                || all(text)
+                || text.matches("(?s).*(除了|不要|不含|别|之外|不是|除外|第.+[和、及]).*")
+                || history.size() < 2
+                || !(history.get(history.size() - 2)
+                        instanceof org.springframework.ai.chat.messages.AssistantMessage last))
+            return true;
+        var info = last.getMetadata();
+        String entity = tool.startsWith("follow_") ? "customer" : tool.split("_")[0];
+        int n =
+                Character.isDigit(index.charAt(0))
+                        ? Integer.parseInt(index)
+                        : "一二三四五六七八九十".indexOf(index.replace('两', '二')) + 1;
+        if (!entity.equals(info.get("entity"))
+                || !(info.get("visibleIds") instanceof List<?> ids)
+                || n < 1
+                || n > ids.size()) return true;
+        String id = Objects.toString(ids.get(n - 1), "");
+        if (!id.matches("[1-9][0-9]*")) return true;
+        if ("plan".equals(entity))
+            args.put("period", Objects.toString(info.get("period"), "daily"));
+        args.remove("targetMode");
+        args.put("id", id);
+        return true;
+    }
+
     /** Only user-specified numbers or a server-issued receipt can identify a record directly. */
     static void bind(
             String tool,
@@ -75,16 +126,26 @@ final class TargetLookup {
         args.remove("targetMode");
         args.remove("targetMine");
         boolean same = prior != null && tool.equals(prior.tool());
-        boolean indirect = text.matches("(?s).*(刚才|刚刚|上一个|这条|这家|那家|那个|把它|勾掉|放回待办).*");
+        boolean indirect =
+                text.matches("(?s).*(刚才|刚刚|上一个|这条|这家|那家|那个|把它|勾掉|放回待办|放回去|刚那|他上次|她上次|那通电话).*");
         var explicit =
                 Pattern.compile("(?:编号|[iI][dD]|#)\\s*[：:]?\\s*([0-9]+)(?![0-9])").matcher(text);
         boolean given = explicit.find();
         if (given) args.put("id", explicit.group(1));
+        if (!given && bindOrdinal(tool, args, text, history)) return;
         if (same
                 && scopedToNewSet(text)
                 && !text.contains(prior.args().getOrDefault("targetName", "")))
             args.remove("targetName");
         String name = args.getOrDefault("targetName", "").strip();
+        if (tool.startsWith("follow_") && !given && (name.isBlank() || !text.contains(name))) {
+            var subject =
+                    Pattern.compile("^([一-龥]{2,12}?)(?:刚刚?|又)(?:又)?(?:说|回|发|打|来)").matcher(text);
+            if (subject.find() && !subject.group(1).matches("他们|客户|对方|我们|那家|这家")) {
+                name = subject.group(1).replaceFirst("(那边|这边|那家|这家)$", "");
+                args.put("targetName", name);
+            }
+        }
         if (name.isBlank()
                 || name.matches("(?:我的|今天的|全部|所有|每日计划|每周计划|计划|客户|员工|编号|全部计划|今天|所有客户)")
                 || !text.contains(name) && !(same && name.equals(prior.args().get("targetName"))))
@@ -96,7 +157,21 @@ final class TargetLookup {
                                 .equals(prior.args().get("targetDepartment"))))
             args.remove("targetDepartment");
         boolean scoped = text.matches("(?s).*(今天|明天|后天|昨天|本周|下周|上周|全部|所有|全都|全选|自己查编号).*");
+        if (tool.equals("customer_detail") && text.matches(".*那通电话.*打给谁.*")) {
+            scoped = false;
+            args.remove("targetName");
+        }
+        if (tool.equals("plan_edit") && text.matches(".*刚那通电话.*")) args.remove("targetName");
+        if (tool.startsWith("plan_") && !given) {
+            var keyword =
+                    Pattern.compile("^(?:今天|明天|后天)?(?:去|把)?([一-龥]{2,10}?)(?:这条|那条|的电话|的回访)")
+                            .matcher(text);
+            if (keyword.find() && !keyword.group(1).matches("刚才|刚刚|今天|明天|我的|全部|所有|计划|每日计划"))
+                args.put("targetName", keyword.group(1));
+        }
         if (tool.startsWith("plan_")) {
+            if (tool.equals("plan_completion") && text.matches(".*(?:的电话|回电话|打电话).*") && !all(text))
+                args.put("targetActivity", "电话");
             var date =
                     Pattern.compile("今天|明天|后天|昨天|本周|下周|上周|[0-9]{4}-[0-9]{2}-[0-9]{2}")
                             .matcher(text);
@@ -150,13 +225,27 @@ final class TargetLookup {
                 && prior.args().containsKey("id")
                 && (indirect || !prior.args().containsKey("targetDate")))
             args.put("id", prior.args().get("id"));
-        if (!given && !scoped && indirect && !args.containsKey("targetName")) {
+        // A qualified short name can refer to the immediately preceding customer receipt.
+        // Keep ordinary name searches and explicit switches on the normal disambiguation path.
+        boolean recentCustomer =
+                Set.of("customer_edit", "customer_detail", "follow_add", "follow_list")
+                                .contains(tool)
+                        && args.containsKey("targetName")
+                        && args.get("targetName").length() >= 2
+                        && text.matches("(?s).*(刚才|刚刚|刚回我|刚说|刚又发|上次怎么说).*")
+                        && !text.matches("(?s).*(另一|换一|别的|全部|所有|同名|不是).*");
+        if (!given
+                && !scoped
+                && ((indirect && !args.containsKey("targetName")) || recentCustomer)) {
             String entity = tool.startsWith("follow_") ? "customer" : tool.split("_")[0];
             for (int i = history.size() - 2; i >= 0; i--) {
                 if (!(history.get(i)
                         instanceof org.springframework.ai.chat.messages.AssistantMessage m))
                     continue;
                 var meta = m.getMetadata();
+                if (recentCustomer
+                        && !Objects.toString(meta.get("recordName"), "")
+                                .startsWith(args.get("targetName"))) break;
                 if (Objects.toString(meta.get("entity"), "").isEmpty()) continue;
                 if (!entity.equals(meta.get("entity"))) break;
                 if ("plan".equals(entity)
@@ -219,6 +308,19 @@ final class TargetLookup {
                 for (var r : rows) {
                     String name = recordName(r);
                     if (!name.contains(keyword)) continue;
+                    String activity = args.get("targetActivity");
+                    if (activity != null
+                            && !name.contains(activity)
+                            && !Objects.toString(r.get("contentText"), "").contains(activity))
+                        continue;
+                    if ("true".equals(args.get("excludeCustomer"))) {
+                        if (customerRelated(r)) continue;
+                        // Never treat a partial projection as proof that deletion is safe.
+                        if (!r.containsKey("contentText") || !r.containsKey("remark")) {
+                            var detail = crm.planItem(period, u, ((Number) r.get("id")).longValue());
+                            if (detail.isEmpty() || customerRelated(detail)) continue;
+                        }
+                    }
                     String label =
                             name
                                     + " · "
@@ -395,6 +497,12 @@ final class TargetLookup {
         if (t.matches(".*(删|勾|标记完成|完成).*")
                 && !(d.tool().endsWith("delete") && t.contains("删")
                         || d.tool().equals("plan_completion") && !t.contains("删"))) return null;
+        if (d.tool().startsWith("plan_")
+                && t.matches("(?:今天|今日)的?全选(?:吧)?")
+                && d.day() != null
+                && d.day().equals(d.args().get("targetDate"))
+                && !"weekly".equals(d.args().get("period")))
+            return available.stream().map(Candidate::id).toList();
         if (t.matches("(?:这些|它们)?(?:全部|全选|全都|所有|都)(?:选中|删除|删掉|删了|标记完成|完成|吧|这些)?"))
             return available.stream().map(Candidate::id).toList();
         String choices = t.replaceFirst("^(?:只选|只删|只要|选择|选|删)", "").replaceFirst("吧$", "");
@@ -415,6 +523,27 @@ final class TargetLookup {
             return List.copyOf(selected);
         }
         if (!d.selection().selected().isEmpty()) return null;
+        // Only a positive, unique match may narrow a pending edit. Never select the negated clause.
+        if (d.tool().equals("plan_edit") && t.matches(".+那条[，,].+别动")) {
+            String include = t.split("那条", 2)[0],
+                    exclude = t.split("[，,]", 2)[1].replaceFirst("的?别动$", "");
+            var positive =
+                    available.stream()
+                            .filter(
+                                    c ->
+                                            c.name().contains(include)
+                                                    || include.startsWith("收")
+                                                            && include.length() >= 3
+                                                            && c.name()
+                                                                    .contains(
+                                                                            "签收"
+                                                                                    + include
+                                                                                            .substring(
+                                                                                                    1)))
+                            .filter(c -> !c.name().contains(exclude))
+                            .toList();
+            return positive.size() == 1 ? List.of(positive.getFirst().id()) : List.of();
+        }
         String phrase =
                 t.replaceFirst("^(?:只删|只选|选择|就选|选|我要)", "")
                         .replaceFirst("(?:那条|那个|这条|的那个|吧)$", "")

@@ -55,7 +55,10 @@ services:
         condition: service_healthy
     environment:
       SERVER_PORT: 18081
+      XINHE_AI_MASTER_KEY: ${XINHE_AI_MASTER_KEY:-}
+      XINHE_AI_KEY_FILE: /data/ai-keys/master
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      XINHE_AI_DASHSCOPE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com}
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-xinhe_nexus}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai
       SPRING_DATASOURCE_USERNAME: root
       SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
@@ -75,6 +78,7 @@ services:
       XINHE_CRM_UPLOAD_DIR: /data/uploads/crm
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
+      - ai-keys:/data/ai-keys
       - expense-uploads:/data/uploads/expense
       - crm-uploads:/data/uploads/crm
     networks: [xinhe-network]
@@ -107,6 +111,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  ai-keys:
   mysql-data:
     name: xinhe-nexus-mysql-data
   redis-data:

@@ -9,7 +9,48 @@ import java.util.stream.Stream;
 final class AiInputs {
     private AiInputs() {}
 
-    static Map<String, String> read(
+    record Forms(Map<String, Map<String, String>> data) {
+        Map<String, String> form(String id) {
+            return data.getOrDefault(id, Map.of());
+        }
+
+        Map<String, String> legacy() {
+            var result = new LinkedHashMap<String, String>();
+            data.values()
+                    .forEach(
+                            values ->
+                                    values.forEach(
+                                            (k, v) -> {
+                                                if (result.putIfAbsent(k, v) != null)
+                                                    throw new IllegalArgumentException("多个表单字段重复");
+                                            }));
+            return result;
+        }
+    }
+
+    private static boolean visible(
+            JsonNode rule, Map<String, Map<String, Object>> inputs, ObjectMapper json) {
+        if (rule.isMissingNode()) return true;
+        Object actual =
+                inputs.getOrDefault(rule.path("formId").asString(), Map.of())
+                        .get(rule.path("field").asString());
+        boolean empty =
+                actual == null
+                        || actual.toString().isBlank()
+                        || actual instanceof List<?> l && l.isEmpty();
+        var value = rule.path("value");
+        return switch (rule.path("operator").asString()) {
+            case "eq" -> value.equals(json.valueToTree(actual));
+            case "ne" -> !value.equals(json.valueToTree(actual));
+            case "in" ->
+                    value.valueStream().anyMatch(v -> v.asString().equals(String.valueOf(actual)));
+            case "empty" -> empty;
+            case "notEmpty" -> !empty;
+            default -> throw new IllegalArgumentException("请更新表单");
+        };
+    }
+
+    static Forms read(
             ObjectMapper json,
             JsonNode blocks,
             JsonNode formIds,
@@ -17,8 +58,8 @@ final class AiInputs {
         var forms = Objects.requireNonNullElse(inputs, Map.<String, Map<String, Object>>of());
         Set<String> allowed = new HashSet<>();
         formIds.forEach(id -> allowed.add(id.asString()));
-        if (!allowed.equals(forms.keySet())) throw new IllegalArgumentException("提交的表单不匹配");
-        var params = new LinkedHashMap<String, String>();
+        if (!allowed.containsAll(forms.keySet())) throw new IllegalArgumentException("提交的表单不匹配");
+        var validated = new LinkedHashMap<String, Map<String, String>>();
         var leaves =
                 blocks.valueStream()
                         .flatMap(
@@ -31,10 +72,20 @@ final class AiInputs {
             if (!allowed.remove(id)) continue;
             if (!"form".equals(block.path("type").asString()))
                 throw new IllegalArgumentException("无效的表单");
+            if (!visible(block.path("visibleWhen"), forms, json)) {
+                if (forms.containsKey(id)) throw new IllegalArgumentException("隐藏表单不可提交");
+                continue;
+            }
+            if (forms.get(id) == null) throw new IllegalArgumentException("请补全表单");
+            var params = new LinkedHashMap<String, String>();
+            validated.put(id, params);
             var values = new LinkedHashMap<>(forms.get(id));
             for (var f : block.path("fields")) {
                 String key = f.path("key").asString();
                 Object value = values.remove(key);
+                if (f.path("readOnly").asBoolean()
+                        && !json.valueToTree(value).equals(block.path("values").path(key)))
+                    throw new IllegalArgumentException("只读字段已变化");
                 boolean empty =
                         value == null
                                 || value instanceof String s && s.isBlank()
@@ -44,9 +95,6 @@ final class AiInputs {
                         throw new IllegalArgumentException("请填写" + f.path("label").asString());
                     continue;
                 }
-                if (f.path("readOnly").asBoolean()
-                        && !json.valueToTree(value).equals(block.path("values").path(key)))
-                    throw new IllegalArgumentException("只读字段已变化");
                 String normalized = fieldValue(json, f, value);
                 if (params.putIfAbsent(key, normalized) != null)
                     throw new IllegalArgumentException("多个表单字段重复");
@@ -54,10 +102,10 @@ final class AiInputs {
             if (!values.isEmpty()) throw new IllegalArgumentException("包含未展示的字段");
         }
         if (!allowed.isEmpty()) throw new IllegalArgumentException("表单已变化");
-        return params;
+        return new Forms(validated);
     }
 
-    private static String fieldValue(ObjectMapper json, JsonNode f, Object value) {
+    static String fieldValue(ObjectMapper json, JsonNode f, Object value) {
         String error = "请检查" + f.path("label").asString();
         switch (f.path("kind").asString()) {
             case "select" -> {
@@ -84,6 +132,13 @@ final class AiInputs {
             case "boolean" -> {
                 if (!(value instanceof Boolean)) throw new IllegalArgumentException(error);
             }
+            case "datetime" -> {
+                try {
+                    java.time.LocalDateTime.parse(value.toString());
+                } catch (java.time.format.DateTimeParseException e) {
+                    throw new IllegalArgumentException(error);
+                }
+            }
             case "date" -> {
                 try {
                     java.time.LocalDate.parse(value.toString());
@@ -94,6 +149,7 @@ final class AiInputs {
             case "text", "tel", "textarea" -> {
                 if (!(value instanceof String s) || s.length() > f.path("maxLength").asInt(2000))
                     throw new IllegalArgumentException(error);
+                TurnContext.checkMessage(s);
             }
             default -> throw new IllegalArgumentException("不支持的表单控件");
         }

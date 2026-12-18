@@ -153,6 +153,168 @@ public class CrmService {
         return db.queryForList(sql.toString(),args.toArray());
     }
 
+    /** Corrections never replace the original communication or advance its contact time. */
+    private static final String EFFECTIVE_CONTACT = """
+            NOT EXISTS (SELECT 1 FROM crm_follow_up newer WHERE newer.company_id=f.company_id
+                  AND newer.correction_of_id=COALESCE(f.correction_of_id,f.id) AND newer.id>f.id)
+            """;
+
+    public List<Map<String,Object>> inactiveCustomers(ManagementUser u, LocalDate through) {
+        access(u,"crm:customer:view");
+        access(u,"crm:followup:view");
+        return db.queryForList("""
+            SELECT c.id,c.customer_name customerName,c.customer_no customerNo,c.version,
+                   DATE(c.created_at) opened,DATE(l.lastContact) lastContact
+              FROM crm_customer c LEFT JOIN (
+                SELECT company_id,customer_id,MAX(occurred_at) lastContact FROM crm_follow_up
+                 WHERE company_id=? AND correction_of_id IS NULL GROUP BY company_id, customer_id
+              ) l ON l.customer_id=c.id AND c.company_id=l.company_id
+             WHERE c.company_id=? AND c.owner_user_id=? AND c.deleted_at IS NULL
+               AND COALESCE(l.lastContact,c.created_at) < ?
+             ORDER BY lastContact IS NULL,lastContact,c.id
+            """, u.companyId(),u.companyId(),u.id(),through.plusDays(1));
+    }
+
+    public List<Map<String,Object>> personalContacts(ManagementUser u, LocalDate from, LocalDate until) {
+        access(u,"crm:customer:view");
+        access(u,"crm:followup:view");
+        return db.queryForList("""
+            SELECT c.id,c.customer_name customerName,f.occurred_at occurredAt
+              FROM crm_customer c JOIN crm_follow_up f ON c.company_id=f.company_id AND c.id=f.customer_id
+             WHERE c.company_id=? AND c.deleted_at IS NULL AND f.created_by=? AND f.correction_of_id IS NULL
+               AND f.occurred_at>=? AND f.occurred_at<? AND
+            """ + customerScope(u) + " ORDER BY f.occurred_at,f.id", u.companyId(),u.id(),from,until);
+    }
+
+    public List<Map<String,Object>> personalNewCustomers(ManagementUser u, LocalDate from, LocalDate until) {
+        access(u,"crm:customer:view");
+        return db.queryForList("""
+            SELECT c.id,c.customer_name customerName FROM crm_customer c WHERE c.company_id=? AND c.created_by=?
+              AND c.created_at>=? AND c.created_at<? AND c.deleted_at IS NULL AND
+            """ + customerScope(u) + " ORDER BY c.id", u.companyId(),u.id(),from,until);
+    }
+
+    public List<Map<String,Object>> finishedByMe(ManagementUser u,PlanPeriod period,LocalDate from,LocalDate until) {
+        access(u,"crm:plan:view");
+        return db.queryForList(period.sql("SELECT i.id, " + PLAN_ITEM_NAME + " AS name,i.completed_at completedAt " +
+                PLAN_ITEM_SOURCE + PLAN_ITEM_ASSOCIATIONS + """
+                WHERE i.company_id=? AND i.completed_by=? AND i.is_completed=1 AND i.deleted_at IS NULL
+                  AND i.completed_at>=? AND i.completed_at<? AND
+                """ + planItemScope(u) + " ORDER BY i.completed_at,i.id"), u.companyId(),u.id(),from,until);
+    }
+
+    @Transactional
+    public void correctFollowup(ManagementUser u,long customerId,long expected,String field,String value) {
+        access(u,"crm:followup:view");
+        access(u,"crm:followup:create");
+        ensureCustomerVisible(u,customerId);
+        var row=db.queryForList("""
+            SELECT COALESCE(correction_of_id,id) root FROM crm_follow_up
+             WHERE company_id=? AND customer_id=? AND id=? AND created_by=? FOR UPDATE
+            """,u.companyId(),customerId,expected,u.id());
+        if(row.isEmpty()) throw new ManagementException(HttpStatus.FORBIDDEN,"仅可更正本人登记的跟进");
+        long root=((Number)row.getFirst().get("root")).longValue();
+        var current=db.queryForObject("""
+            SELECT id FROM crm_follow_up WHERE company_id=? AND customer_id=? AND (id=? OR correction_of_id=?)
+             ORDER BY id DESC LIMIT 1 FOR UPDATE
+            """, Long.class,u.companyId(),customerId,root,root);
+        if(!Objects.equals(current,expected)) throw new ManagementException(HttpStatus.CONFLICT,"跟进已更新，请重新核对");
+        String column = switch(field){
+            case "content" -> "content";
+            case "feedback" -> "customer_feedback";
+            case "amount" -> "quote_amount";
+            case "next" -> "next_action";
+            case "when" -> "next_action_at";
+            case "commitment" -> "commitment";
+            default -> throw new IllegalArgumentException("请选择更正字段");
+        };
+        Object replacement=required(value,"更正内容");
+        if(field.equals("amount")){
+            var amount=new java.math.BigDecimal(value);
+            if(amount.signum()<0 || amount.scale()>2 || amount.precision()-amount.scale()>16) throw new IllegalArgumentException("请核对金额");
+            replacement=amount;
+        }
+        if(field.equals("when")) replacement=normalizeDateTime(value);
+        String fields="company_id,customer_id,occurred_at,method,content,customer_feedback,quote_summary,quote_amount,commitment,next_action,next_action_at,created_by";
+        String select=java.util.Arrays.stream(fields.split(",")).map(k->k.equals(column)?"?":k).collect(java.util.stream.Collectors.joining(","));
+        db.update("INSERT INTO crm_follow_up("+fields+",correction_of_id) SELECT "+select+",? FROM crm_follow_up WHERE company_id=? AND id=?",replacement,root,u.companyId(),expected);
+    }
+
+    public void moveVisit(ManagementUser u,long customerId,long planId,LocalDateTime when) {
+        access(u,"crm:plan:edit");
+        ensureCustomerVisible(u,customerId);
+        if(db.update("UPDATE crm_follow_up_plan SET scheduled_at=? WHERE company_id=? AND customer_id=? AND plan_item_id=?",
+                when,u.companyId(),customerId,planId)!=1) throw new ManagementException(HttpStatus.CONFLICT,"关联安排已变化");
+    }
+
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void lockCopySource(ManagementUser u,long id,int version) {
+        access(u,"crm:plan:view");
+        access(u,"crm:plan:create");
+        var source=db.queryForList("SELECT version FROM crm_daily_plan_item WHERE company_id=? AND id=? AND deleted_at IS NULL FOR UPDATE",Integer.class,u.companyId(),id);
+        if(source.isEmpty() || source.getFirst()!=version)throw new IllegalArgumentException("原计划已变化，请重新核对");
+    }
+
+    public List<Map<String,Object>> scheduledVisits(ManagementUser u,long customerId,boolean lock) {
+        access(u,"crm:plan:view");
+        ensureCustomerVisible(u,customerId);
+        return db.queryForList("""
+                SELECT i.id,i.version,i.plan_name name,l.follow_up_id contactId,
+                  TIMESTAMP(p.plan_date,TIME(l.scheduled_at)) scheduled
+                FROM crm_follow_up_plan l JOIN crm_daily_plan_item i ON i.id=l.plan_item_id AND i.company_id=l.company_id
+                JOIN crm_daily_plan p ON p.id=i.daily_plan_id AND p.company_id=i.company_id
+                WHERE l.company_id=? AND l.customer_id=? AND i.customer_id=l.customer_id AND p.owner_user_id=?
+                  AND i.deleted_at IS NULL AND p.deleted_at IS NULL AND i.is_completed=0 ORDER BY scheduled
+                """+(lock?" FOR UPDATE":""),u.companyId(),customerId,u.id());
+    }
+
+    @Transactional
+    public void linkVisit(ManagementUser u,long customerId,Long contactId,long planId,LocalDateTime when){
+        access(u,"crm:plan:create");
+        ensureCustomerVisible(u,customerId);
+        db.update("INSERT INTO crm_follow_up_plan(company_id,customer_id,follow_up_id,plan_item_id,scheduled_at,created_by) VALUES (?,?,?,?,?,?)",
+                u.companyId(),customerId,contactId,planId,when,u.id());
+    }
+
+    @Transactional
+    public void lockCustomerVersion(ManagementUser u,long customerId,int version){
+        access(u,"crm:customer:view");
+        ensureCustomerVisible(u,customerId);
+        if(db.queryForList("SELECT id FROM crm_customer WHERE company_id=? AND id=? AND version=? AND deleted_at IS NULL FOR UPDATE",
+                u.companyId(),customerId,version).isEmpty())throw new ManagementException(HttpStatus.CONFLICT,"客户已变化，请重新核对");
+    }
+
+    /** Only the latest follow-up for a visible customer may contribute a pending reminder. */
+    public List<Map<String,Object>> dueCustomers(ManagementUser u, LocalDate today) {
+        access(u, "crm:customer:view");
+        access(u, "crm:followup:view");
+        return db.queryForList("""
+            WITH last_contact AS (
+                SELECT f.customer_id, f.company_id, f.next_action, f.next_action_at,
+                    ROW_NUMBER() OVER(PARTITION BY f.customer_id ORDER BY f.occurred_at DESC,COALESCE(f.correction_of_id,f.id) DESC) ranking
+                FROM crm_follow_up f WHERE f.company_id=? AND
+            """ + EFFECTIVE_CONTACT + """
+            )
+            SELECT c.id,c.customer_name customerName,c.owner_user_id ownerUserId,
+                f.next_action nextAction, DATE_FORMAT(f.next_action_at,'%Y-%m-%d %H:%i') dueAt
+            FROM last_contact f JOIN crm_customer c ON c.id=f.customer_id AND c.company_id=f.company_id
+            WHERE f.ranking=1 AND f.next_action_at<? AND c.deleted_at IS NULL AND
+            """ + customerScope(u) + " ORDER BY f.next_action_at,c.id",u.companyId(),today.plusDays(1));
+    }
+
+    /** Used only for disambiguating members already authorized for the relevant CRM picker. */
+    public List<Map<String,Object>> memberDepartments(ManagementUser u, boolean plan) {
+        access(u,plan?"crm:plan:view":"crm:customer:view");
+        return db.queryForList("""
+            SELECT DISTINCT up.user_id id, org.org_name department
+            FROM sys_user_position up JOIN sys_position p ON p.id=up.position_id AND p.company_id=up.company_id
+            JOIN sys_org_unit org ON org.id=p.org_unit_id AND org.company_id=p.company_id
+            WHERE up.company_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL
+              AND p.status='ENABLED' AND p.deleted_at IS NULL AND org.status='ENABLED' AND org.deleted_at IS NULL
+            ORDER BY up.user_id,org.org_name
+            """,u.companyId());
+    }
+
     public Map<String,Object> customer(ManagementUser u, long id) {
         access(u,"crm:customer:view"); ensureCustomerVisible(u,id);
         Map<String,Object> result=db.queryForMap("SELECT c.id,c.customer_no customerNo,c.customer_name customerName,c.phone,c.address,c.source,c.category_id categoryId,cat.category_name categoryName,c.owner_user_id ownerUserId,ou.display_name ownerName,CASE WHEN ou.status <> 'ENABLED' OR ou.deleted_at IS NOT NULL OR ouc.status <> 'ENABLED' OR ouc.deleted_at IS NOT NULL THEN 'DEPARTED' ELSE 'ACTIVE' END ownerStatus,c.remark,c.version FROM crm_customer c LEFT JOIN sys_user ou ON ou.id=c.owner_user_id LEFT JOIN sys_user_company ouc ON ouc.user_id=c.owner_user_id AND ouc.company_id=c.company_id LEFT JOIN crm_customer_category cat ON cat.id=c.category_id AND cat.company_id=c.company_id AND cat.deleted_at IS NULL WHERE c.company_id=? AND c.id=? AND c.deleted_at IS NULL",u.companyId(),id);
@@ -171,6 +333,37 @@ public class CrmService {
     @Transactional public long createCategory(ManagementUser u,CategoryInput input){access(u,"crm:customer:create");String name=required(input.categoryName(),"分类名称");if(input.parentId()!=null&&db.queryForList("SELECT id FROM crm_customer_category WHERE company_id=? AND id=? AND deleted_at IS NULL",u.companyId(),input.parentId()).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"上级分类不存在");return insert("INSERT INTO crm_customer_category(company_id,parent_id,category_name,created_by,updated_by) VALUES(?,?,?,?,?)",u.companyId(),input.parentId(),name,u.id(),u.id());}
     @Transactional public void setFavorite(ManagementUser u,long customerId,boolean favorite){access(u,"crm:customer:view");ensureCustomerVisible(u,customerId);if(favorite)db.update("INSERT INTO crm_customer_favorite(company_id,customer_id,user_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE deleted_at=NULL,updated_at=NOW()",u.companyId(),customerId,u.id());else db.update("UPDATE crm_customer_favorite SET deleted_at=NOW(),updated_at=NOW() WHERE company_id=? AND customer_id=? AND user_id=? AND deleted_at IS NULL",u.companyId(),customerId,u.id());}
     public List<Map<String,Object>> myCustomers(ManagementUser u){access(u,"crm:customer:view");return db.queryForList("SELECT id,customer_no customerNo,customer_name customerName FROM crm_customer WHERE company_id=? AND owner_user_id=? AND deleted_at IS NULL ORDER BY customer_name",u.companyId(),u.id());}
+
+    /** A successful handoff can revoke the current user's read access. Do not reload the customer afterwards. */
+    @Transactional
+    public void transferCustomer(ManagementUser user, long id, long owner, List<Long> partners, int version) {
+        access(user,"crm:customer:view");
+        access(user,"crm:customer:edit");
+        access(user,"crm:customer:owner:edit");
+        ensureCustomerVisible(user,id);
+        validateAssignable(user,owner);
+        if (partners != null) {
+            if (partners.contains(owner) || partners.contains(user.id()))
+                throw new ManagementException(HttpStatus.BAD_REQUEST,"请检查协作人，不能选择新负责人或本人");
+            updateCollaborators(user,id,partners);
+        }
+        int changed = db.update("""
+                UPDATE crm_customer SET owner_user_id=?,version=version+1,updated_by=?
+                WHERE company_id=? AND id=? AND version=? AND deleted_at IS NULL AND owner_user_id<>?
+                """,owner,user.id(),user.companyId(),id,version,owner);
+        if(changed!=1)throw new ManagementException(HttpStatus.CONFLICT,"客户已变化，请重新核对");
+    }
+
+    @Transactional
+    public void changeCustomerFields(ManagementUser u,long id,int version,Long category,List<Long> partners){
+        access(u,"crm:customer:edit");
+        lockCustomerVersion(u,id,version);
+        if(category!=null) validateCategory(u,category);
+        else if(partners!=null) updateCollaborators(u,id,partners);
+        else throw new IllegalArgumentException("请选择调整内容");
+        db.update("UPDATE crm_customer SET category_id=COALESCE(?,category_id),version=version+1,updated_by=? WHERE company_id=? AND id=? AND version=?",
+                category,u.id(),u.companyId(),id,version);
+    }
 
     @Transactional public Map<String,Object> saveCustomer(ManagementUser u, Long id, CustomerInput in) {
         access(u,id==null?"crm:customer:create":"crm:customer:edit");
@@ -205,15 +398,15 @@ public class CrmService {
 
     public List<Map<String,Object>> followups(ManagementUser u,long customerId) {
         access(u,"crm:followup:view"); ensureCustomerVisible(u,customerId);
-        List<Map<String,Object>> rows=db.queryForList("SELECT f.id,f.occurred_at occurredAt,f.method,f.content,f.customer_feedback customerFeedback,f.quote_summary quoteSummary,f.quote_amount quoteAmount,f.commitment,f.next_action nextAction,f.next_action_at nextActionAt,f.created_by createdBy,usr.display_name creatorName FROM crm_follow_up f JOIN sys_user usr ON usr.id=f.created_by WHERE f.company_id=? AND f.customer_id=? ORDER BY f.occurred_at DESC,f.id DESC",u.companyId(),customerId);
-        for(Map<String,Object> row:rows)row.put("attachments",db.queryForList("SELECT id,file_name fileName,content_type contentType,file_size fileSize,uploaded_by uploadedBy,created_at createdAt FROM crm_follow_up_attachment WHERE company_id=? AND follow_up_id=? AND deleted_at IS NULL ORDER BY id",u.companyId(),row.get("id")));
+        List<Map<String,Object>> rows=db.queryForList("SELECT f.id,COALESCE(f.correction_of_id,f.id) originalId,f.correction_of_id correctionOfId,f.created_at revisedAt,f.occurred_at occurredAt,f.method,f.content,f.customer_feedback customerFeedback,f.quote_summary quoteSummary,f.quote_amount quoteAmount,f.commitment,f.next_action nextAction,f.next_action_at nextActionAt,f.created_by createdBy,usr.display_name creatorName FROM crm_follow_up f JOIN sys_user usr ON usr.id=f.created_by WHERE f.company_id=? AND f.customer_id=? AND "+EFFECTIVE_CONTACT+" ORDER BY f.occurred_at DESC,COALESCE(f.correction_of_id,f.id) DESC",u.companyId(),customerId);
+        for(Map<String,Object> row:rows)row.put("attachments",db.queryForList("SELECT id,file_name fileName,content_type contentType,file_size fileSize,uploaded_by uploadedBy,created_at createdAt FROM crm_follow_up_attachment WHERE company_id=? AND follow_up_id IN (SELECT id FROM crm_follow_up WHERE company_id=? AND (id=? OR correction_of_id=?)) AND deleted_at IS NULL ORDER BY id",u.companyId(),u.companyId(),row.get("originalId"),row.get("originalId")));
         return rows;
     }
     @Transactional public long addFollowup(ManagementUser u,long customerId,FollowupInput f) {
         access(u,"crm:followup:create"); ensureCustomerVisible(u,customerId);
         if(f.content()==null||f.content().isBlank())throw new ManagementException(HttpStatus.BAD_REQUEST,"跟进内容不能为空");
         String method=f.method()==null?"VISIT":f.method();
-        if(!List.of("VISIT","ONLINE","OTHER").contains(method))throw new ManagementException(HttpStatus.BAD_REQUEST,"跟进方式仅支持拜访、线上或其他");
+        if(!List.of("VISIT","PHONE","ONLINE","OTHER").contains(method))throw new ManagementException(HttpStatus.BAD_REQUEST,"跟进方式仅支持拜访、电话、线上或其他");
         return insert("INSERT INTO crm_follow_up(company_id,customer_id,occurred_at,method,content,customer_feedback,quote_summary,quote_amount,commitment,next_action,next_action_at,created_by) VALUES(?,?,COALESCE(?,NOW()),?,?,?,?,?,?,?,?,?)",
             u.companyId(),customerId,normalizeDateTime(f.occurredAt()),method,f.content().trim(),trim(f.customerFeedback()),trim(f.quoteSummary()),f.quoteAmount(),trim(f.commitment()),trim(f.nextAction()),normalizeDateTime(f.nextActionAt()),u.id());
     }
@@ -302,7 +495,9 @@ public class CrmService {
         String sourceDateFilter = currentMonth
                 ? " AND source.$date <= ? AND (source.$date >= ? OR i.is_completed=0 OR i.completed_at >= ?)"
                 : " AND source.$date BETWEEN ? AND ?";
-        String dataset = "WITH plan_items AS (SELECT i.id, " + PLAN_ITEM_NAME + """
+        // Day-scoped assistant queries also match body/remark clues. The public month list stays compact.
+        String searchFields = displayDay == null ? "" : "i.content_text AS contentText, i.remark, ";
+        String dataset = "WITH plan_items AS (SELECT i.id, " + searchFields + PLAN_ITEM_NAME + """
                  AS name, i.version, i.priority, i.is_completed AS completed,
                 """ + PLAN_ITEM_OWNERS + """
                  i.customer_id AS customerId,
@@ -333,8 +528,9 @@ public class CrmService {
         Long total = db.queryForObject(dataset + "SELECT COUNT(*)" + fromPeriod, Long.class, args.toArray());
         args.add(limit);
         args.add((Math.max(page, 1) - 1L) * limit);
-        var rows = db.queryForList(dataset + """
-                SELECT id, version, name, priority, completed, ownerId, assigneeUserId, ownerName, assignerName,
+        String searchColumns = displayDay == null ? "" : "contentText, remark, ";
+        var rows = db.queryForList(dataset + "SELECT " + searchColumns + """
+                id, version, name, priority, completed, ownerId, assigneeUserId, ownerName, assignerName,
                     customerId, collaboratorName, customerName,
                     DATE_FORMAT(source_date,'%Y-%m-%d') AS planDate,
                     DATE_FORMAT(source_date,'%Y-%m-%d') AS sourceDate,
@@ -936,7 +1132,7 @@ public class CrmService {
     private void validateCategory(ManagementUser u,Long categoryId){if(categoryId!=null&&db.queryForList("SELECT id FROM crm_customer_category WHERE company_id=? AND id=? AND deleted_at IS NULL",u.companyId(),categoryId).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"客户分类不存在");}
     private void validateSource(String source){String value=trim(source);if(value!=null&&!List.of("抖音","小红书","老客户推荐","设计师推荐","材料商推荐","扫楼","其他").contains(value))throw new ManagementException(HttpStatus.BAD_REQUEST,"客户来源渠道无效");}
     private void validateAssignable(ManagementUser u,long user){if(db.queryForList("SELECT 1 FROM sys_user_company uc JOIN sys_user us ON us.id=uc.user_id WHERE uc.company_id=? AND uc.user_id=? AND uc.status='ENABLED' AND us.status='ENABLED' AND us.deleted_at IS NULL",u.companyId(),user).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"负责人必须是本公司启用用户");if(db.queryForList("SELECT 1 FROM sys_permission p WHERE p.permission_code='crm:customer:view' AND p.status='ENABLED' AND p.deleted_at IS NULL AND (EXISTS(SELECT 1 FROM sys_user_position up JOIN sys_position_permission pp ON pp.position_id=up.position_id AND pp.company_id=up.company_id WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL AND pp.permission_id=p.id) OR EXISTS(SELECT 1 FROM sys_user_permission uperm WHERE uperm.company_id=? AND uperm.user_id=? AND uperm.permission_id=p.id))",u.companyId(),user,u.companyId(),user).isEmpty())throw new ManagementException(HttpStatus.BAD_REQUEST,"负责人尚未获得CRM权限");}
-    private void updateCollaborators(ManagementUser u,long customerId,List<Long> ids){access(u,"crm:customer:collaborator:edit");db.update("UPDATE crm_customer_collaborator SET deleted_at=NOW() WHERE company_id=? AND customer_id=? AND deleted_at IS NULL",u.companyId(),customerId);if(ids==null)return;for(Long id:ids){if(id==null||id==u.id())continue;validateAssignable(u,id);db.update("INSERT INTO crm_customer_collaborator(company_id,customer_id,user_id,created_by) VALUES(?,?,?,?)",u.companyId(),customerId,id,u.id());}}
+    private void updateCollaborators(ManagementUser u,long customerId,List<Long> ids){access(u,"crm:customer:collaborator:edit");db.update("UPDATE crm_customer_collaborator SET deleted_at=NOW() WHERE company_id=? AND customer_id=? AND deleted_at IS NULL",u.companyId(),customerId);if(ids==null)return;for(Long id:ids){if(id==null||id==u.id())continue;validateAssignable(u,id);db.update("INSERT INTO crm_customer_collaborator(company_id,customer_id,user_id,created_by) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE deleted_at=NULL",u.companyId(),customerId,id,u.id());}}
     private String required(String s,String label){if(s==null||s.isBlank())throw new ManagementException(HttpStatus.BAD_REQUEST,label+"不能为空");return s.trim();}
     private String normalizeDateTime(String value){String clean=trim(value);if(clean==null)return null;return clean.replace('T',' ').replaceAll("Z$","");}
     /** JDBC 的 INSERT 使用 GeneratedKeyHolder 读取主键，避免依赖不兼容的 INSERT 返回值语法。 */

@@ -62,18 +62,23 @@ class McpEndpoint {
                                 var input = json.valueToTree(params.get("arguments"));
                                 if (scope == null || !task.equals(input.path("task").asString()))
                                     throw new ManagementException(HttpStatus.FORBIDDEN, "操作授权不匹配");
-                                var receipt =
-                                        chat.action(
-                                                user,
-                                                task,
-                                                json.treeToValue(
-                                                        input.path("input"),
-                                                        Conversations.Submit.class));
-                                yield Map.of(
-                                        "content",
-                                        List.of(Map.of("type", "text", "text", "操作已处理")),
-                                        "structuredContent",
-                                        receipt);
+                                try {
+                                    var receipt =
+                                            chat.action(
+                                                    user,
+                                                    task,
+                                                    json.treeToValue(
+                                                            input.path("input"),
+                                                            Conversations.Submit.class));
+                                    yield Map.of(
+                                            "content",
+                                            List.of(Map.of("type", "text", "text", "操作已处理")),
+                                            "structuredContent",
+                                            receipt);
+                                } catch (IllegalArgumentException ex) {
+                                    throw new ManagementException(
+                                            HttpStatus.CONFLICT, "操作信息已变化或不完整，请刷新后重新核对。");
+                                }
                             }
                             var args = new LinkedHashMap<String, String>();
                             if (!(params.getOrDefault("arguments", Map.of())

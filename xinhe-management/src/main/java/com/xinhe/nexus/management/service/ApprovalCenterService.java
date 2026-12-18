@@ -34,12 +34,22 @@ public class ApprovalCenterService {
     }
 
     // Branches project only common fields. The same predicates guard list, detail and decisions.
+    private static final String APPLICANT_DEPARTMENT = """
+        (SELECT GROUP_CONCAT(DISTINCT o.org_name ORDER BY o.org_name SEPARATOR '、')
+         FROM sys_user_position up
+         JOIN sys_position p ON p.company_id=up.company_id AND p.id=up.position_id
+         JOIN sys_org_unit o ON o.company_id=p.company_id AND o.id=p.org_unit_id
+         WHERE up.company_id=r.company_id AND up.user_id=u.id
+         AND up.deleted_at IS NULL AND p.deleted_at IS NULL AND o.deleted_at IS NULL
+         AND up.status='ENABLED' AND p.status='ENABLED' AND o.status='ENABLED')
+        """;
+
     private String source(Kind type, ManagementUser actor) {
         boolean admin = actor.roles().contains("COMPANY_ADMIN");
         boolean all = admin || actor.permissions().contains("*");
         return switch (type) {
             case LEAVE -> """
-                SELECT id,NULL documentNo,applicant_name applicantName,
+                SELECT id,NULL documentNo,applicant_name applicantName,department_name applicantDept,start_date eventDate,
                        CASE WHEN status='PENDING_MANAGER' AND final_reviewer_id IS NULL THEN 'SINGLE_ADMIN' ELSE status END node,
                        submitted_at submittedAt,
                        COALESCE(manager_acted_at,submitted_at) queuedAt
@@ -48,7 +58,8 @@ public class ApprovalCenterService {
                   OR (status='PENDING_FINAL' AND final_reviewer_id=:actor AND :admin))
                 """;
             case EXPENSE -> """
-                SELECT r.id,r.claim_no documentNo,u.display_name applicantName,r.status node,r.submitted_at submittedAt,
+                SELECT r.id,r.claim_no documentNo,u.display_name applicantName,
+                       (SELECT org_name FROM sys_org_unit WHERE company_id=r.company_id AND id=r.applicant_org_id) applicantDept,NULL eventDate,r.status node,r.submitted_at submittedAt,
                        COALESCE(r.first_reviewed_at,r.submitted_at) queuedAt
                 FROM oa_expense_claim r JOIN sys_user u ON u.id=r.applicant_user_id
                 WHERE r.company_id=:company AND r.deleted_at IS NULL AND r.applicant_user_id<>:actor
@@ -56,19 +67,19 @@ public class ApprovalCenterService {
                   OR (r.status='REVIEWING' AND :finalApprove AND (r.current_reviewer_id IS NULL OR r.current_reviewer_id=:actor)))
                 """;
             case CORRECTION -> all || actor.permissions().contains("oa:attendance:correction:review") ? """
-                SELECT r.id,NULL documentNo,u.display_name applicantName,r.status node,r.created_at submittedAt,r.created_at queuedAt
+                SELECT r.id,NULL documentNo,u.display_name applicantName,%s applicantDept,r.attendance_date eventDate,r.status node,r.created_at submittedAt,r.created_at queuedAt
                 FROM oa_attendance_correction_request r JOIN sys_user u ON u.id=r.user_id
                 WHERE r.company_id=:company AND r.user_id<>:actor AND r.approver_user_id=:actor AND r.status='PENDING'
-                """ : null;
+                """.formatted(APPLICANT_DEPARTMENT) : null;
             case PROFILE -> admin || actor.permissions().contains("hr:profile:approve") ? """
-                SELECT r.id,NULL documentNo,u.display_name applicantName,r.status node,r.created_at submittedAt,r.created_at queuedAt
+                SELECT r.id,NULL documentNo,u.display_name applicantName,%s applicantDept,NULL eventDate,r.status node,r.created_at submittedAt,r.created_at queuedAt
                 FROM hr_employee_profile_change_request r JOIN sys_user u ON u.id=r.applicant_user_id
                 WHERE r.company_id=:company AND r.applicant_user_id<>:actor AND r.approver_user_id=:actor AND r.status='PENDING'
-                """ : null;
+                """.formatted(APPLICANT_DEPARTMENT) : null;
             case SALES ->
                 all || actor.permissions().contains("crm:sales-order:approve")
                     ? """
-                SELECT o.id,o.application_no documentNo,u.display_name applicantName,o.approval_status node,o.created_at submittedAt,o.updated_at queuedAt
+                SELECT o.id,o.application_no documentNo,u.display_name applicantName,NULL applicantDept,NULL eventDate,o.approval_status node,o.created_at submittedAt,o.updated_at queuedAt
                 FROM crm_sales_order o JOIN sys_user u ON u.id=o.created_by
                 WHERE o.company_id=:company AND o.created_by<>:actor AND o.approval_status='PENDING_APPROVAL' AND (
                 """ + sales.salesOrderManagerScope(actor) + ")"
@@ -93,16 +104,29 @@ public class ApprovalCenterService {
     @Transactional(readOnly = true)
     public Map<String, Object> tasks(ManagementUser user, Long company, Kind kind, String keyword, LocalDate from,
         LocalDate to, int page, int size) {
+        return tasks(user, company, kind, keyword, from, to, page, size, false);
+    }
+
+    // Workbench actions operate solely as the selected account. Filter before de-duplication.
+    @Transactional(readOnly = true)
+    public Map<String, Object> myOaTasks(ManagementUser user, Kind kind, String keyword, int page, int size) {
+        return tasks(user, user.companyId(), kind, keyword, null, null, page, size, true);
+    }
+
+    private Map<String, Object> tasks(ManagementUser user, Long company, Kind kind, String keyword, LocalDate from,
+        LocalDate to, int page, int size, boolean currentOaOnly) {
         if (page < 1 || size < 1 || size > 100)
             throw new ManagementException(HttpStatus.BAD_REQUEST, "分页参数无效");
         var args = new HashMap<String, Object>();
         var branches = new ArrayList<String>();
         var companies = new LinkedHashMap<Long, String>();
         for (var actor : accounts.approvalAccounts(user)) {
+            if (currentOaOnly && actor.id() != user.id()) continue;
             companies.put(actor.companyId(), actor.companyName());
             if (company != null && !company.equals(actor.companyId()))
                 continue;
             for (Kind type : Kind.values()) {
+                if (currentOaOnly && type == Kind.SALES) continue;
                 if (kind != null && type != kind)
                     continue;
                 String sql = source(type, actor);
@@ -144,6 +168,7 @@ public class ApprovalCenterService {
                 ? List.of()
                 : db.queryForList(
                       "SELECT id,documentNo,applicantName,node,submittedAt,companyId,companyName,accountId,type"
+                          + (currentOaOnly ? ",applicantDept,eventDate" : "")
                           + query + " ORDER BY queuedAt,companyId,type,id,accountId LIMIT :size OFFSET :offset",
                       args));
     }

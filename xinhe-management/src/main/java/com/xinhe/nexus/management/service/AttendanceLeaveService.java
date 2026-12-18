@@ -384,7 +384,7 @@ public class AttendanceLeaveService {
     public record Decision(boolean approve, String comment) {}
     public record Preview(List<Day> days, List<LocalDate> conflictDates, String managerName, String finalReviewerName) {}
     public record Day(LocalDate date, AttendanceCalendar.DayType dayType) {
-        boolean workday() { return dayType == AttendanceCalendar.DayType.WORKDAY; }
+        public boolean workday() { return dayType == AttendanceCalendar.DayType.WORKDAY; }
     }
     public record Attachment(String fileName, String contentType, byte[] bytes) {}
     private record Route(String departmentName, Long managerId, String managerName,
