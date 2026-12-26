@@ -133,7 +133,16 @@ ORDER BY started_at DESC, id DESC
                 sender.send(event, node, refs.issue(event), List.of(node.owner()));
                 return;
             }
-            List<Long> candidates =
+            boolean department = switch(event.kind()) {
+                case LEAVE -> "PENDING_MANAGER".equals(node.status());
+                case EXPENSE -> "PENDING".equals(node.status()) || ("REVIEWING".equals(node.status()) && node.reviewer()!=null);
+                case CORRECTION, SALES, ERP -> true;
+                default -> false;
+            };
+            List<Long> group = department ? db.queryForList("""
+                    SELECT reviewer_id FROM org_live_reviewer WHERE company_id=? AND kind=? AND document_id=?
+                    """,Long.class,event.company(),event.kind().name(),event.id()) : List.of();
+            List<Long> candidates = !group.isEmpty() ? group :
                     node.reviewer() != null
                             ? List.of(node.reviewer())
                             : db.queryForList(

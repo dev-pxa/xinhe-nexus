@@ -110,13 +110,15 @@ public class CrmSalesService {
     public Map<String,Object> create(ManagementUser u,OrderInput input) {
         require(u,"crm:sales-order:create");
         Map<String,Object> customer=ownedCustomer(u,input.customerId());
-        long approver=departmentApprover(u);
+        var candidates=departmentApprovers(u);
+        long approver=((Number)candidates.getFirst().get("id")).longValue();
         String applicationNo="CRM-SO-"+String.format("%08d",nextNumber(u.companyId(),"CRM_SALES_ORDER"));
         GeneratedKeyHolder key=new GeneratedKeyHolder();
         db.update(c->{var ps=c.prepareStatement("INSERT INTO crm_sales_order(company_id,application_no,customer_id,customer_name_snapshot,phone_snapshot,shipping_address_snapshot,salesperson_user_id,approval_status,total_amount,remark,approver_user_id,created_by,updated_by) VALUES(?,?,?,?,?,?,?,'PENDING_APPROVAL',0,?,?,?,?)",Statement.RETURN_GENERATED_KEYS);ps.setLong(1,u.companyId());ps.setString(2,applicationNo);ps.setLong(3,input.customerId());ps.setString(4,(String)customer.get("customerName"));ps.setString(5,trim(input.phone()));ps.setString(6,trim(input.shippingAddress()));ps.setLong(7,u.id());ps.setString(8,trim(input.remark()));ps.setLong(9,approver);ps.setLong(10,u.id());ps.setLong(11,u.id());return ps;},key);
         long id=key.getKey().longValue();
         BigDecimal total=replaceLines(u,id,input.lines());
         db.update("UPDATE crm_sales_order SET total_amount=? WHERE company_id=? AND id=?",total,u.companyId(),id);
+        OrganizationApprovers.snapshot(db,u.companyId(),"SALES",id,u.id(),candidates,"crm:sales-order:approve");
         log(u,id,"SUBMIT",null,"PENDING_APPROVAL",null);
         events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "PENDING_APPROVAL", ApprovalReminder.Trigger.AUTOMATIC));
         return Map.of("id",id,"applicationNo",applicationNo,"approvalStatus","PENDING_APPROVAL","totalAmount",total);
@@ -130,11 +132,13 @@ public class CrmSalesService {
         String from=(String)rows.get(0).get("approvalStatus");
         if(!Set.of("REJECTED","WITHDRAWN").contains(from))throw bad("只有已驳回或已撤回订单可以修改重提");
         Map<String,Object> customer=ownedCustomer(u,input.customerId());
-        long approver=departmentApprover(u);
+        var candidates=departmentApprovers(u);
+        long approver=((Number)candidates.getFirst().get("id")).longValue();
         db.update("DELETE FROM crm_sales_order_line WHERE company_id=? AND order_id=?",u.companyId(),id);
         BigDecimal total=replaceLines(u,id,input.lines());
         int changed=db.update("UPDATE crm_sales_order SET customer_id=?,customer_name_snapshot=?,phone_snapshot=?,shipping_address_snapshot=?,total_amount=?,remark=?,approver_user_id=?,approval_status='PENDING_APPROVAL',approval_comment=NULL,approved_at=NULL,version=version+1,updated_by=? WHERE company_id=? AND id=? AND version=?",input.customerId(),customer.get("customerName"),trim(input.phone()),trim(input.shippingAddress()),total,trim(input.remark()),approver,u.id(),u.companyId(),id,input.version()==null?((Number)rows.get(0).get("version")).intValue():input.version());
         if(changed!=1)throw new ManagementException(HttpStatus.CONFLICT,"订单已被其他人修改，请刷新后重试");
+        OrganizationApprovers.snapshot(db,u.companyId(),"SALES",id,u.id(),candidates,"crm:sales-order:approve");
         log(u,id,"RESUBMIT",from,"PENDING_APPROVAL",null);
         events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "PENDING_APPROVAL", ApprovalReminder.Trigger.AUTOMATIC, ((Number) rows.get(0).get("version")).intValue() + 1));
         return order(u,id);
@@ -159,6 +163,7 @@ public class CrmSalesService {
             throw new ManagementException(HttpStatus.FORBIDDEN,"申请人不能审批自己的销售订单");
         }
         if(!canManageOrder(u,id))throw new ManagementException(HttpStatus.FORBIDDEN,"你不是该销售人员组织链上的负责人，无权审批此订单");
+        db.update("UPDATE crm_sales_order SET approver_user_id=? WHERE company_id=? AND id=?",u.id(),u.companyId(),id);
         String safeOpinion=sanitizeRichText(opinion);
         if(!approve){db.update("UPDATE crm_sales_order SET approval_status='REJECTED',approval_comment=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,u.id(),u.companyId(),id);log(u,id,"REJECT","PENDING_APPROVAL","REJECTED",safeOpinion);
             events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "REJECTED", ApprovalReminder.Trigger.RESULT, ((Number) order.get("version")).intValue()+1));
@@ -188,22 +193,25 @@ return orderDetail(u,id);}
     private void ensureOrderVisible(ManagementUser u,long id){if(db.queryForList("SELECT o.id FROM crm_sales_order o WHERE o.company_id=? AND o.id=? AND "+salesOrderScope(u),u.companyId(),id).isEmpty())throw new ManagementException(HttpStatus.NOT_FOUND,"销售订单不存在或无权查看");}
     private String salesOrderScope(ManagementUser u){
         if(admin(u))return "1=1";
-        return "(o.salesperson_user_id="+u.id()+" OR "+salesOrderManagerScope(u)+")";
+        return "(o.salesperson_user_id="+u.id()+" OR "+organizationScope(u)+")";
     }
-    /** 直属审批人及销售人员所在组织链上的所有负责人均可查看和审批。 */
-    String salesOrderManagerScope(ManagementUser u){
+    // Management visibility is broader than the approval snapshot.
+    String salesOrderManagerScope(ManagementUser u) {
+        return OrganizationApprovers.scope("SALES","o",String.valueOf(u.id()),organizationScope(u));
+    }
+
+    private String organizationScope(ManagementUser u){
         if(admin(u))return "1=1";
-        return "(o.approver_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position op JOIN sys_position opos ON opos.id=op.position_id JOIN sys_org_unit emporg ON emporg.id=opos.org_unit_id JOIN sys_org_unit mgrorg ON mgrorg.company_id=emporg.company_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%') WHERE op.company_id=o.company_id AND op.user_id=o.salesperson_user_id AND op.deleted_at IS NULL AND (mgrorg.manager_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position mp WHERE mp.company_id=mgrorg.company_id AND mp.user_id="+u.id()+" AND mp.position_id=mgrorg.manager_position_id AND mp.status='ENABLED' AND mp.deleted_at IS NULL))))";
+        return "((o.approver_user_id="+u.id()+" AND (o.approval_status<>'PENDING_APPROVAL' OR NOT EXISTS(SELECT 1 FROM org_review_candidate c WHERE c.company_id=o.company_id AND c.document_id=o.id AND c.kind='SALES'))) OR EXISTS(SELECT 1 FROM sys_user_position op JOIN sys_position opos ON opos.id=op.position_id JOIN sys_org_unit emporg ON emporg.id=opos.org_unit_id JOIN sys_org_unit mgrorg ON mgrorg.company_id=emporg.company_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%') WHERE op.company_id=o.company_id AND op.user_id=o.salesperson_user_id AND op.deleted_at IS NULL AND EXISTS(SELECT 1 FROM org_active_manager m WHERE m.company_id=mgrorg.company_id AND m.org_unit_id=mgrorg.id AND m.user_id="+u.id()+")))";
     }
     boolean canManageOrder(ManagementUser u,long id){
-        if(admin(u))return true;
         return !db.queryForList("SELECT o.id FROM crm_sales_order o WHERE o.company_id=? AND o.id=? AND ("+salesOrderManagerScope(u)+")",u.companyId(),id).isEmpty();
     }
     private void ensureCustomerVisible(ManagementUser u,long id){if(admin(u))return;Integer n=db.queryForObject("SELECT COUNT(*) FROM crm_customer c WHERE c.company_id=? AND c.id=? AND c.deleted_at IS NULL AND (c.owner_user_id=? OR EXISTS(SELECT 1 FROM crm_customer_collaborator cc WHERE cc.company_id=c.company_id AND cc.customer_id=c.id AND cc.user_id=? AND cc.deleted_at IS NULL))",Integer.class,u.companyId(),id,u.id(),u.id());if(n==null||n==0)throw new ManagementException(HttpStatus.NOT_FOUND,"客户不存在或无权查看");}
-    private long departmentApprover(ManagementUser user) {
-        var manager = OrganizationApprovers.nearest(db, user.companyId(), user.id(), "crm:sales-order:approve");
-        if (manager == null) throw bad("本部门及上级组织未找到有效且有销售订单审批权限的负责人，请联系管理员配置");
-        return ((Number)manager.get("id")).longValue();
+    private List<Map<String,Object>> departmentApprovers(ManagementUser user) {
+        var manager = OrganizationApprovers.nearestAll(db, user.companyId(), user.id(), "crm:sales-order:approve");
+        if (manager.isEmpty()) throw bad("本部门及上级组织未找到有效且有销售订单审批权限的负责人，请联系管理员配置");
+        return manager;
     }
 
     private long nextNumber(long companyId,String type){db.update("INSERT INTO erp_number_sequence(company_id,document_type,current_value) VALUES(?,?,1) ON DUPLICATE KEY UPDATE current_value=current_value+1",companyId,type);return db.queryForObject("SELECT current_value FROM erp_number_sequence WHERE company_id=? AND document_type=?",Long.class,companyId,type);}

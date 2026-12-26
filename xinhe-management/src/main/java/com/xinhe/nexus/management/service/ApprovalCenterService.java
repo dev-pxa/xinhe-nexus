@@ -11,7 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class ApprovalCenterService {
-    public enum Kind { LEAVE, CORRECTION, PROFILE, EXPENSE, SALES }
+    public enum Kind { LEAVE, CORRECTION, PROFILE, EXPENSE, SALES, ERP }
     public record Decision(Boolean approve, String opinion, Integer version, String node) {}
     private final NamedParameterJdbcTemplate db;
     private final UserAccountRepository accounts;
@@ -20,10 +20,19 @@ public class ApprovalCenterService {
     private final PersonalProfileService profile;
     private final ExpenseService expense;
     private final CrmSalesService sales;
+    private final ErpService erp;
 
     public ApprovalCenterService(NamedParameterJdbcTemplate db, UserAccountRepository accounts,
         AttendanceLeaveService leave, AttendanceService attendance, PersonalProfileService profile,
         ExpenseService expense, CrmSalesService sales) {
+        this(db, accounts, leave, attendance, profile, expense, sales, new ErpService(db.getJdbcTemplate()));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ApprovalCenterService(NamedParameterJdbcTemplate db, UserAccountRepository accounts,
+        AttendanceLeaveService leave, AttendanceService attendance, PersonalProfileService profile,
+        ExpenseService expense, CrmSalesService sales, ErpService erp) {
+        this.erp = erp;
         this.db = db;
         this.accounts = accounts;
         this.leave = leave;
@@ -31,6 +40,26 @@ public class ApprovalCenterService {
         this.profile = profile;
         this.expense = expense;
         this.sales = sales;
+    }
+
+    public List<String> departmentReviewers(ManagementUser user, Kind type) {
+        if (user.companyId() == null) throw new ManagementException(HttpStatus.BAD_REQUEST, "请先选择公司");
+        boolean admin = user.roles().contains("COMPANY_ADMIN") || user.permissions().contains("*");
+        String permission = switch (type) {
+            case CORRECTION -> "oa:attendance:correction:review";
+            case SALES -> {
+                if (!admin && !user.permissions().contains("crm:sales-order:create")
+                        && !user.permissions().contains("crm:sales-order:edit")) throw unavailable();
+                yield "crm:sales-order:approve";
+            }
+            case ERP -> {
+                if (!admin && !user.permissions().contains("erp:sales-order:create")) throw unavailable();
+                yield "erp:sales-order:approve";
+            }
+            default -> throw new ManagementException(HttpStatus.BAD_REQUEST, "不支持的申请类型");
+        };
+        return OrganizationApprovers.nearestAll(db.getJdbcTemplate(), user.companyId(), user.id(), permission)
+                .stream().map(row -> String.valueOf(row.get("name"))).toList();
     }
 
     // Branches project only common fields. The same predicates guard list, detail and decisions.
@@ -54,28 +83,34 @@ public class ApprovalCenterService {
                        submitted_at submittedAt,
                        COALESCE(manager_acted_at,submitted_at) queuedAt
                 FROM oa_attendance_leave_request WHERE company_id=:company AND applicant_id<>:actor
-                AND ((status='PENDING_MANAGER' AND manager_id=:actor AND (final_reviewer_id IS NOT NULL OR :admin))
+                AND ((status='PENDING_MANAGER' AND %s AND (final_reviewer_id IS NOT NULL OR :admin))
                   OR (status='PENDING_FINAL' AND final_reviewer_id=:actor AND :admin))
-                """;
+                """.formatted(OrganizationApprovers.scope("LEAVE","oa_attendance_leave_request",":actor","manager_id=:actor"));
             case EXPENSE -> """
                 SELECT r.id,r.claim_no documentNo,u.display_name applicantName,
                        (SELECT org_name FROM sys_org_unit WHERE company_id=r.company_id AND id=r.applicant_org_id) applicantDept,NULL eventDate,r.status node,r.submitted_at submittedAt,
                        COALESCE(r.first_reviewed_at,r.submitted_at) queuedAt
                 FROM oa_expense_claim r JOIN sys_user u ON u.id=r.applicant_user_id
                 WHERE r.company_id=:company AND r.deleted_at IS NULL AND r.applicant_user_id<>:actor
-                AND ((r.status='PENDING' AND r.current_reviewer_id=:actor)
-                  OR (r.status='REVIEWING' AND :finalApprove AND (r.current_reviewer_id IS NULL OR r.current_reviewer_id=:actor)))
-                """;
+                AND ((r.status='PENDING' AND %s)
+                  OR (r.status='REVIEWING' AND :finalApprove AND (r.current_reviewer_id IS NULL OR %1$s)))
+                """.formatted(OrganizationApprovers.scope("EXPENSE","r",":actor","r.current_reviewer_id=:actor"));
             case CORRECTION -> all || actor.permissions().contains("oa:attendance:correction:review") ? """
                 SELECT r.id,NULL documentNo,u.display_name applicantName,%s applicantDept,r.attendance_date eventDate,r.status node,r.created_at submittedAt,r.created_at queuedAt
                 FROM oa_attendance_correction_request r JOIN sys_user u ON u.id=r.user_id
-                WHERE r.company_id=:company AND r.user_id<>:actor AND r.approver_user_id=:actor AND r.status='PENDING'
-                """.formatted(APPLICANT_DEPARTMENT) : null;
+                WHERE r.company_id=:company AND r.user_id<>:actor AND %s AND r.status='PENDING'
+                """.formatted(APPLICANT_DEPARTMENT, OrganizationApprovers.scope("CORRECTION","r",":actor","r.approver_user_id=:actor")) : null;
             case PROFILE -> admin || actor.permissions().contains("hr:profile:approve") ? """
                 SELECT r.id,NULL documentNo,u.display_name applicantName,%s applicantDept,NULL eventDate,r.status node,r.created_at submittedAt,r.created_at queuedAt
                 FROM hr_employee_profile_change_request r JOIN sys_user u ON u.id=r.applicant_user_id
                 WHERE r.company_id=:company AND r.applicant_user_id<>:actor AND r.approver_user_id=:actor AND r.status='PENDING'
                 """.formatted(APPLICANT_DEPARTMENT) : null;
+            case ERP -> all || actor.permissions().contains("erp:sales-order:approve") ? """
+                SELECT o.id,o.application_no documentNo,u.display_name applicantName,NULL applicantDept,NULL eventDate,
+                    o.status node,o.created_at submittedAt,o.updated_at queuedAt
+                FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by
+                WHERE o.company_id=:company AND o.created_by<>:actor AND o.status='PENDING_APPROVAL' AND %s
+                """.formatted(OrganizationApprovers.scope("ERP","o",":actor","o.approver_user_id=:actor")) : null;
             case SALES ->
                 all || actor.permissions().contains("crm:sales-order:approve")
                     ? """
@@ -126,7 +161,7 @@ public class ApprovalCenterService {
             if (company != null && !company.equals(actor.companyId()))
                 continue;
             for (Kind type : Kind.values()) {
-                if (currentOaOnly && type == Kind.SALES) continue;
+                if (currentOaOnly && (type == Kind.SALES || type==Kind.ERP)) continue;
                 if (kind != null && type != kind)
                     continue;
                 String sql = source(type, actor);
@@ -200,7 +235,14 @@ public class ApprovalCenterService {
         var task = pending(user, company, account, type, id);
         task.row().put("companyId",company);
         task.row().put("type", type.name());
-        var data = documentData(task.actor(), type, id);
+        var data = new HashMap<>(documentData(task.actor(), type, id));
+        if (type!=Kind.PROFILE && !"PENDING_FINAL".equals(task.row().get("node")) && !"REVIEWING".equals(task.row().get("node"))) {
+            var names=db.queryForList("""
+                    SELECT reviewer_name FROM org_live_reviewer WHERE company_id=:company AND kind=:kind
+                    AND document_id=:id ORDER BY reviewer_id
+                    """,Map.of("company",company,"kind",type.name(),"id",id),String.class);
+            if (!names.isEmpty()) data.put("candidateNames",String.join("、",names)+(names.size()>1?"（任一人审批）":""));
+        }
         return Map.of("companyName", task.actor().companyName(), "task", task.row(), "data", data);
     }
 
@@ -209,6 +251,7 @@ public class ApprovalCenterService {
         return switch (type) {
             case EXPENSE -> expense.detail(actor, id);
             case LEAVE -> leave.detail(actor, id);
+            case ERP -> erp.orderDetail(actor,id);
             case SALES -> sales.orderDetail(actor, id);
             case PROFILE ->
                 db.queryForMap("SELECT review_comment reviewComment,before_data beforeData,after_data afterData FROM "
@@ -216,7 +259,8 @@ public class ApprovalCenterService {
                     args);
             case CORRECTION ->
                 db.queryForMap("SELECT review_comment reviewComment,attendance_date attendanceDate,requested_punch_time "
-                               + "requestedPunchTime,punch_type punchType,location_address locationAddress,reason "
+                               + "requestedPunchTime,punch_type punchType,location_address locationAddress,reason, "
+                               + "reviewed_at reviewedAt,(SELECT display_name FROM sys_user WHERE id=reviewed_by) reviewerName "
                                + "FROM oa_attendance_correction_request WHERE company_id=:company AND id=:id",
                     args);
         };
@@ -241,6 +285,12 @@ public class ApprovalCenterService {
                     throw unavailable();
                 expense.review(
                     actor, id, decision.approve() ? "APPROVE" : "REJECT", decision.opinion(), decision.version());
+            }
+            case ERP -> {
+                var version = db.queryForObject("SELECT version FROM erp_sales_order WHERE company_id=:company AND id=:id FOR UPDATE",
+                        Map.of("company",company,"id",id),Integer.class);
+                if (!Objects.equals(version,decision.version())) throw unavailable();
+                erp.decideOrder(actor,id,decision.approve(),decision.opinion());
             }
             case SALES -> {
                 var version = db.queryForObject(

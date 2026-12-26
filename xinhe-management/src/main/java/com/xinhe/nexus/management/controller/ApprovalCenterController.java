@@ -22,6 +22,13 @@ public class ApprovalCenterController {
         this.service = service;
     }
 
+    @GetMapping("/department-reviewers")
+    public ApiResponse<java.util.List<String>> reviewers(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @RequestParam Kind type) {
+        return ApiResponse.success(service.departmentReviewers(user, type));
+    }
+
     @GetMapping("/tasks")
     public ApiResponse<Map<String, Object>> list(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE)
                                                  ManagementUser user, @RequestParam(required = false) Long company,

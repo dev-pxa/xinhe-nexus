@@ -33,6 +33,12 @@ class CrmPlanItemsHttpTest {
             mvc.perform(get(base).param("year", "2026").param("month", "12")
                     .requestAttr(AuthConstants.CURRENT_USER_ATTRIBUTE, user))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(1));
+            when(service.planItems(period,user,2026,12,1,20,user.id(),null,null,true))
+                    .thenReturn(Map.of("total", 2));
+            mvc.perform(get(base).param("year", "2026").param("month", "12")
+                    .param("ownerMode","effective").param("ownerUserId",Long.toString(user.id()))
+                    .requestAttr(AuthConstants.CURRENT_USER_ATTRIBUTE,user))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(2));
             mvc.perform(get(base + "/42").requestAttr(AuthConstants.CURRENT_USER_ATTRIBUTE, user))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.data.id").value(42));
             mvc.perform(put(base + "/42/completion").requestAttr(AuthConstants.CURRENT_USER_ATTRIBUTE, user)

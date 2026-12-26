@@ -212,8 +212,18 @@ final class StaffCards {
         return card(c);
     }
 
+    private static boolean manages(Map<String,Object> org, String position) {
+        return !position.isEmpty() && (position.equals(str(org,"managerPositionId")) ||
+               org.get("managerPositionIds") instanceof List<?> ids && ids.stream().anyMatch(id -> position.equals(String.valueOf(id))));
+    }
+
     private static String leader(Map<String, Object> org) {
         String name = str(org, "managerName"), role = str(org, "managerPositionName");
+        if (org.get("managerPositions") instanceof List<?> jobs && !jobs.isEmpty()) {
+            role = jobs.stream().map(j -> String.valueOf(((Map<?,?>)j).get("name"))).collect(java.util.stream.Collectors.joining("、"));
+            if (org.get("managers") instanceof Collection<?> members)
+                name = members.stream().map(j -> String.valueOf(((Map<?,?>)j).get("name"))).collect(java.util.stream.Collectors.joining("、"));
+        }
         if (role.isBlank()) return name.isBlank() ? "未设置" : name;
         return (name.isBlank() ? "" : name + "、") + role + "（岗位）";
     }
@@ -308,12 +318,7 @@ final class StaffCards {
                             .anyMatch(
                                     o ->
                                             key(person).equals(str(o, "managerUserId"))
-                                                    || !str(person, "positionId").isEmpty()
-                                                            && str(person, "positionId")
-                                                                    .equals(
-                                                                            str(
-                                                                                    o,
-                                                                                    "managerPositionId"))))
+                                                    || manages(o,str(person,"positionId"))))
                 impact += "该员工担任部门负责人，请核对审批交接。";
             confirmation = identity + "。";
             ok = enable ? "确认启用" : "确认停用";
@@ -332,7 +337,7 @@ final class StaffCards {
         } else if (manager) {
             var target = org;
             if (key(person).equals(str(org, "managerUserId"))
-                    && str(org, "managerPositionId").isEmpty()) return Reply.say("该员工已经是部门负责人。");
+                    && str(org, "managerPositionId").isEmpty() && (!(org.get("managerPositionIds") instanceof List<?> ids) || ids.isEmpty())) return Reply.say("该员工已经是部门负责人。");
             position = Long.valueOf(str(person, "positionId"));
             title = "设置部门负责人";
             changes.add(fact("部门", departmentLabel(org)));
@@ -353,7 +358,7 @@ final class StaffCards {
                                             (String) target.get("contactPhone"),
                                             (String) target.get("description"),
                                             str(target, "status"),
-                                            ((Number) target.get("version")).intValue()));
+                                            ((Number) target.get("version")).intValue(),List.of()));
         } else {
             boolean access = tool.equals("staff_access");
             var allowedOrgs =
@@ -451,7 +456,7 @@ final class StaffCards {
                                 .toList();
                 if (!managed.isEmpty()) return Reply.say("该员工仍是其他部门的指定负责人，请先完成负责人交接。");
                 impact = "每人只有一个岗位，原岗位权限会被替换，个人额外权限保留。";
-                if (orgs.stream().anyMatch(o -> key(job).equals(str(o, "managerPositionId"))))
+                if (orgs.stream().anyMatch(o -> manages(o,key(job))))
                     impact += "目标岗位也是部门负责人岗位。";
                 confirmation = "将" + identity + "调至" + jobLabel(job) + "。";
                 ok = "确认调岗";

@@ -64,7 +64,9 @@ class CrmSalesServiceTest {
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
         verify(db).queryForList(sql.capture(), any(Object[].class));
         assertTrue(sql.getValue().contains("emporg.org_path LIKE CONCAT(mgrorg.org_path,'%')"));
-        assertTrue(sql.getValue().contains("mgrorg.manager_user_id=99"));
+        assertTrue(sql.getValue().contains("org_active_manager"));
+        assertTrue(sql.getValue().contains("org_live_reviewer"));
+        assertTrue(sql.getValue().contains("candidate.reviewer_id=99"));
         assertTrue(sql.getValue().contains("o.approver_user_id=99"));
         assertFalse(sql.getValue().contains("o.approver_user_id=?"));
     }
@@ -94,7 +96,9 @@ class CrmSalesServiceTest {
 
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
         verify(db).queryForList(sql.capture(), any(Object[].class));
-        assertTrue(sql.getValue().contains("mgrorg.manager_user_id=99"));
+        assertTrue(sql.getValue().contains("org_active_manager"));
+        assertTrue(sql.getValue().contains("org_live_reviewer"));
+        assertTrue(sql.getValue().contains("candidate.reviewer_id=99"));
         assertTrue(sql.getValue().contains("emporg.org_path LIKE CONCAT(mgrorg.org_path,'%')"));
     }
 

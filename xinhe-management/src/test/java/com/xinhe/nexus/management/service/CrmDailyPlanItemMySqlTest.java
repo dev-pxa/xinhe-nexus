@@ -133,6 +133,13 @@ class CrmDailyPlanItemMySqlTest {
             long id = id(service.addDailyPlanItem(OWNER, assignment(COLLABORATOR.id())));
             assertEquals(1L, db.queryForObject("SELECT COUNT(*) FROM crm_daily_plan_item WHERE company_id=?", Long.class, COMPANY));
             var date = today();
+            assertEquals(0L, service.planItems(PlanPeriod.DAILY,OWNER,date.getYear(),date.getMonthValue(),
+                    1,20,OWNER.id(),null,null,true).get("total"));
+            assertEquals(1L, service.planItems(PlanPeriod.DAILY,OWNER,date.getYear(),date.getMonthValue(),
+                    1,20,recipient.id(),null,null,true).get("total"));
+            assertTrue(service.planOwners(OWNER, PlanPeriod.DAILY).stream()
+                    .anyMatch(row -> ((Number)row.get("id")).longValue() == recipient.id()));
+            assertTrue(service.planOwners(OTHER, PlanPeriod.DAILY).isEmpty());
             for (var actor : List.of(OWNER, recipient)) {
                 var results = service.dailyPlanItems(actor, date.getYear(), date.getMonthValue(), 1, 20, actor.id());
                 assertEquals(1L, results.get("total"));
@@ -377,6 +384,8 @@ class CrmDailyPlanItemMySqlTest {
             serviceAt(LocalDate.of(2026, 12, 27)).completePlanItem(weekly, OWNER, ordinary, true);
 
             var current = serviceAt(LocalDate.of(2027, 1, 1));
+            assertEquals(1L,current.planItems(weekly,OWNER,2027,1,1,20,OWNER.id(),null,null,true).get("total"));
+            assertEquals(1L,current.planItems(weekly,COLLABORATOR,2027,1,1,20,COLLABORATOR.id(),null,null,true).get("total"));
             for (int visit = 0; visit < 2; visit++) {
                 for (var actor : List.of(OWNER, COLLABORATOR)) {
                     var page = current.planItems(weekly, actor, 2027, 1, 1, 20, actor.id());

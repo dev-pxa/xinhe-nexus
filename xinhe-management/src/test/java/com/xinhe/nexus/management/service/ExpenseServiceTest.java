@@ -34,6 +34,8 @@ class ExpenseServiceTest {
         when(db.queryForMap(anyString(), any(Object[].class))).thenReturn(rawClaim("PENDING", 20L, 10L, 3));
         when(db.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(Long.class), any(Object[].class)))
                 .thenReturn(101L);
+        when(db.queryForObject(org.mockito.ArgumentMatchers.contains("org_live_reviewer"),
+                org.mockito.ArgumentMatchers.eq(Boolean.class), any(Object[].class))).thenReturn(true);
         when(db.update(anyString(), any(Object[].class))).thenReturn(1);
 
         service.review(manager, 88L, "APPROVE", "同意", 3);

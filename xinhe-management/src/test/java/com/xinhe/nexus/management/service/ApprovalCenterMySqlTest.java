@@ -159,7 +159,7 @@ class ApprovalCenterMySqlTest {
             var client=org.mockito.Mockito.mock(FeishuBotClient.class);
             var sender=new FeishuApprovalSender(db,client,java.net.URI.create("https://nexus.test/login"),"tenant","app",true);
             var e=new ApprovalReminder(91102,Kind.LEAVE,91005,"PENDING_FINAL",ApprovalReminder.Trigger.AUTOMATIC);
-            var n=new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,"2026-12-01 10:00",null,false);
+            var n=new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,"2026-12-01 10:00",null,false,null);
             org.mockito.Mockito.when(client.send(org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.anyList(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.anyString()))
                 .thenReturn(Set.of("f-other"));
@@ -183,6 +183,96 @@ class ApprovalCenterMySqlTest {
     }
 
     @Test
+    void reviewerCardsUseDocumentTotalsForAutomaticAndNudgeMessagesOnly() {
+        scenario(() -> {
+            db.update("""
+                    INSERT INTO sys_feishu_identity(tenant_key,feishu_user_id,feishu_name,user_id,identity_group)
+                    VALUES ('tenant','f-manager','经理',91001,91001),('tenant','f-owner','申请人',91004,91004)
+                    """);
+            db.update("UPDATE sys_company SET approval_feishu_reminders=1 WHERE id IN (91101,91102)");
+            db.update("UPDATE oa_expense_claim SET total_amount=12345.60,approval_round=1 WHERE id=91005");
+            db.update("UPDATE crm_sales_order SET total_amount=9007199254740993.01 WHERE id=91005");
+            db.update("""
+                    INSERT INTO erp_sales_order(id,company_id,application_no,customer_name,status,
+                            total_amount,approver_user_id,created_by,updated_by)
+                    VALUES (91005,91102,'AC-ERP','客户','PENDING_APPROVAL',0,91002,91004,91004)
+                    """);
+            var client = org.mockito.Mockito.mock(FeishuBotClient.class);
+            var sender = new FeishuApprovalSender(db,client,java.net.URI.create("https://nexus.test/"),"tenant","app",true);
+            var users = new UserAccountRepository(db,"XINHE");
+            var refs = new ApprovalReferences(db,users,center,null);
+            var reminders = new ApprovalReminderService(db,users,center,ignored -> {},sender,refs);
+            var automatic = ApprovalReminder.Trigger.AUTOMATIC;
+            var nudge = ApprovalReminder.Trigger.NUDGE;
+            reminders.deliver(new ApprovalReminder(91101,Kind.EXPENSE,91005,"PENDING",automatic,1));
+            db.update("UPDATE oa_expense_claim SET status='REVIEWING',current_reviewer_id=NULL WHERE id=91005");
+            db.update("UPDATE sys_user_company SET is_company_admin=1 WHERE company_id=91101 AND user_id=91001");
+            reminders.deliver(new ApprovalReminder(91101,Kind.EXPENSE,91005,"REVIEWING",nudge,1));
+            reminders.deliver(new ApprovalReminder(91102,Kind.SALES,91005,"PENDING_APPROVAL",nudge));
+            reminders.deliver(new ApprovalReminder(91102,Kind.ERP,91005,"PENDING_APPROVAL",automatic));
+            reminders.deliver(new ApprovalReminder(91102,Kind.LEAVE,91005,"PENDING_FINAL",automatic));
+            db.update("UPDATE crm_sales_order SET approval_status='APPROVED',version=1 WHERE id=91005");
+            reminders.deliver(new ApprovalReminder(91102,Kind.SALES,91005,"APPROVED",ApprovalReminder.Trigger.RESULT,1));
+
+            var cards = org.mockito.ArgumentCaptor.forClass(Object.class);
+            org.mockito.Mockito.verify(client,org.mockito.Mockito.times(6)).send(
+                    org.mockito.ArgumentMatchers.anyString(),org.mockito.ArgumentMatchers.eq("user_id"),
+                    org.mockito.ArgumentMatchers.anyList(),cards.capture(),org.mockito.ArgumentMatchers.anyString());
+            var fields = cards.getAllValues().stream().map(card -> {
+                var body = (Map<?,?>) ((Map<?,?>) card).get("body");
+                var elements = (List<?>) body.get("elements");
+                return (String) ((Map<?,?>) elements.get(1)).get("content");
+            }).toList();
+            assertTrue(fields.get(0).contains("**总金额**　¥12,345.60"));
+            assertTrue(fields.get(1).contains("**总金额**　¥12,345.60"));
+            assertTrue(fields.get(2).contains("**总金额**　¥9,007,199,254,740,993.01"));
+            assertTrue(fields.get(3).contains("**总金额**　¥0.00"));
+            assertFalse(fields.get(4).contains("总金额"));
+            assertFalse(fields.get(5).contains("总金额"));
+        });
+    }
+
+    @Test
+    void departmentRemindersReachOnlyEligibleReviewersAndStopAfterOneActs() {
+        scenario(() -> {
+            db.update("UPDATE sys_company SET approval_feishu_reminders=1 WHERE id=91102");
+            db.update("INSERT INTO sys_user_company(user_id,company_id,is_company_admin) VALUES (91003,91102,0)");
+            db.update("""
+                    INSERT INTO sys_org_unit(id,company_id,org_code,org_name,org_path,org_level)
+                    VALUES (91105,91102,'OR_SIGN','销售部','/91105/',1)
+                    """);
+            db.update("""
+                    INSERT INTO sys_position(id,company_id,org_unit_id,position_code,position_name)
+                    VALUES (91105,91102,91105,'LEAD','总监'),(91106,91102,91105,'VICE','副总监'),
+                           (91107,91102,91105,'EMP','员工')
+                    """);
+            db.update("INSERT INTO sys_org_manager_position(company_id,org_unit_id,position_id) VALUES (91102,91105,91105),(91102,91105,91106)");
+            db.update("INSERT INTO sys_user_position(company_id,user_id,position_id) VALUES (91102,91002,91105),(91102,91003,91106),(91102,91004,91107)");
+            String permission = "oa:attendance:correction:review";
+            db.update("INSERT INTO sys_user_permission(company_id,user_id,permission_id) SELECT 91102,91003,id FROM sys_permission WHERE permission_code=?",permission);
+            var candidates = OrganizationApprovers.nearestAll(db,91102,91004,permission);
+            assertEquals(2,candidates.size());
+            OrganizationApprovers.snapshot(db,91102,"CORRECTION",91005,91004,candidates,permission);
+            var users = new UserAccountRepository(db,"XINHE");
+            var refs = new ApprovalReferences(db,users,center,null);
+            var sender = org.mockito.Mockito.mock(FeishuApprovalSender.class);
+            var reminders = new ApprovalReminderService(db,users,center,ignored -> {},sender,refs);
+            var event = new ApprovalReminder(91102,Kind.CORRECTION,91005,"PENDING",ApprovalReminder.Trigger.AUTOMATIC);
+            reminders.deliver(event);
+            org.mockito.Mockito.verify(sender).send(org.mockito.Mockito.eq(event),org.mockito.Mockito.any(),
+                    org.mockito.Mockito.anyString(),org.mockito.Mockito.argThat(list -> list.size()==2 && list.containsAll(List.of(91002L,91003L))));
+            db.update("DELETE FROM sys_user_permission WHERE company_id=91102 AND user_id=91003");
+            reminders.deliver(event);
+            org.mockito.Mockito.verify(sender).send(org.mockito.Mockito.eq(event),org.mockito.Mockito.any(),
+                    org.mockito.Mockito.anyString(),org.mockito.Mockito.eq(List.of(91002L)));
+            center.decide(login,91102,91002,Kind.CORRECTION,91005,new Decision(false,"需补充说明",null,"PENDING"));
+            reminders.deliver(event);
+            org.mockito.Mockito.verifyNoMoreInteractions(sender);
+            assertThrows(ManagementException.class,() -> center.detail(login,91102,91002,Kind.CORRECTION,91005));
+        });
+    }
+
+    @Test
     void mockFailureAndUncertainTransportStayDistinctAcrossNudges() {
         scenario(() -> {
             db.update("""
@@ -191,7 +281,7 @@ class ApprovalCenterMySqlTest {
                     """);
             var client = org.mockito.Mockito.mock(FeishuBotClient.class);
             var origin = java.net.URI.create("https://nexus.test/");
-            var node = new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,null,null,false);
+            var node = new ApprovalReferences.Node(91004,"PENDING_FINAL",91002L,0,null,null,null,false,null);
             var event = new ApprovalReminder(91102,Kind.LEAVE,91005,"PENDING_FINAL",ApprovalReminder.Trigger.NUDGE);
             new FeishuApprovalSender(db,client,origin,"tenant","app",false)
                 .send(event,node,"sample",List.of(91002L));
@@ -211,12 +301,16 @@ class ApprovalCenterMySqlTest {
     }
 
     @Test
-    void listsFiveKindsWithIndependentRolesStablePaginationAndFilters() {
+    void listsSixKindsWithIndependentRolesStablePaginationAndFilters() {
         scenario(() -> {
-            assertEquals(5L, list().get("total"));
+            db.update("""
+                    INSERT INTO erp_sales_order(id,company_id,application_no,customer_name,status,approver_user_id,created_by,updated_by)
+                    VALUES(91005,91102,'ERP-AC-1','测试客户','PENDING_APPROVAL',91002,91004,91004)
+                    """);
+            assertEquals(6L, list().get("total"));
             assertEquals(2, ((List<?>) list().get("companies")).size());
             var rows = (List<?>) list().get("items");
-            assertEquals(5, rows.size());
+            assertEquals(6, rows.size());
             for (Kind type : Kind.values()) {
                 var page = center.tasks(login, null, type, null, null, null, 1, 20);
                 assertEquals(1L, page.get("total"), type.name());

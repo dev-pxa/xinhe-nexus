@@ -8,6 +8,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.*;
 
 @Service
@@ -36,7 +37,8 @@ public class ApprovalReferences {
             String documentNo,
             String submittedAt,
             String actedAt,
-            boolean singleAdmin) {}
+            boolean singleAdmin,
+            BigDecimal totalAmount) {}
 
     Node current(long company, Kind kind, long id, boolean lock) {
         String sql =
@@ -44,21 +46,22 @@ public class ApprovalReferences {
                     case LEAVE ->
                             "SELECT"
                                 + " applicant_id,status,IF(status='PENDING_FINAL',final_reviewer_id,manager_id),0,NULL,submitted_at,COALESCE(final_acted_at,manager_acted_at),final_reviewer_id"
-                                + " IS NULL FROM oa_attendance_leave_request";
+                                + " IS NULL,NULL FROM oa_attendance_leave_request";
                     case CORRECTION ->
-                            "SELECT user_id,status,approver_user_id,0,NULL,created_at,reviewed_at,0"
+                            "SELECT user_id,status,approver_user_id,0,NULL,created_at,reviewed_at,0,NULL"
                                 + " FROM oa_attendance_correction_request";
                     case PROFILE ->
                             "SELECT"
-                                + " applicant_user_id,status,approver_user_id,0,NULL,created_at,reviewed_at,0"
+                                + " applicant_user_id,status,approver_user_id,0,NULL,created_at,reviewed_at,0,NULL"
                                 + " FROM hr_employee_profile_change_request";
                     case EXPENSE ->
                             "SELECT"
-                                + " applicant_user_id,status,current_reviewer_id,approval_round,claim_no,submitted_at,COALESCE(approved_at,rejected_at),0"
+                                + " applicant_user_id,status,current_reviewer_id,approval_round,claim_no,submitted_at,COALESCE(approved_at,rejected_at),0,total_amount"
                                 + " FROM oa_expense_claim";
+                    case ERP -> "SELECT created_by,status,approver_user_id,version,application_no,created_at,updated_at,0,total_amount FROM erp_sales_order";
                     case SALES ->
                             "SELECT"
-                                + " created_by,approval_status,NULL,version,application_no,created_at,updated_at,0"
+                                + " created_by,approval_status,NULL,version,application_no,created_at,updated_at,0,total_amount"
                                 + " FROM crm_sales_order";
                 };
         return db.query(
@@ -76,7 +79,8 @@ public class ApprovalReferences {
                                         rs.getString(5),
                                         rs.getString(6),
                                         rs.getString(7),
-                                        rs.getBoolean(8))
+                                        rs.getBoolean(8),
+                                        rs.getBigDecimal(9))
                                 : null,
                 company,
                 id);

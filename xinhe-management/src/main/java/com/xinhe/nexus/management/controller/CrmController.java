@@ -45,11 +45,21 @@ public class CrmController {
     @GetMapping("/daily-plans/{id}") public ApiResponse<Map<String,Object>> plan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id){return ApiResponse.success(service.plan(u,id));}
     @PutMapping("/daily-plans/{id}") public ApiResponse<Void> updatePlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id,@RequestBody PlanInput body){service.updatePlan(u,id,body);return ApiResponse.success(null);}
     @DeleteMapping("/daily-plans/{id}") public ApiResponse<Void> deletePlan(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser u,@PathVariable long id){service.deletePlan(u,id);return ApiResponse.success(null);}
+    @GetMapping("/{period:daily|weekly}-plan-owners")
+    public ApiResponse<List<Map<String,Object>>> planOwners(
+            @RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user, @PathVariable String period) {
+        return ApiResponse.success(service.planOwners(user,planPeriod(period)));
+    }
+
     @GetMapping("/{period:daily|weekly}-plan-items")
     public ApiResponse<Map<String, Object>> planItems(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
             @PathVariable String period, @RequestParam int year, @RequestParam int month, @RequestParam(defaultValue = "1") int page,
-            @RequestParam(defaultValue = "20") int pageSize, @RequestParam(required = false) Long ownerUserId) {
-        return ApiResponse.success(service.planItems(planPeriod(period), user, year, month, page, pageSize, ownerUserId));
+            @RequestParam(defaultValue = "20") int pageSize, @RequestParam(required = false) Long ownerUserId,
+            @RequestParam(required=false) String ownerMode) {
+        var frequency = planPeriod(period);
+        if ("effective".equals(ownerMode))
+            return ApiResponse.success(service.planItems(frequency,user,year,month,page,pageSize,ownerUserId,null,null,true));
+        return ApiResponse.success(service.planItems(frequency,user,year,month,page,pageSize,ownerUserId));
     }
     @GetMapping("/{period:daily|weekly}-plan-items/assignment-options")
     public ApiResponse<Map<String, Object>> planAssignmentOptions(

@@ -21,8 +21,12 @@ public final class ManagementDtos {
 
     public record OrgSave(
             String orgName, Long parentId, Long managerUserId, Long managerPositionId,
-            String contactPhone, String description, String status, Integer version
+            String contactPhone, String description, String status, Integer version, List<Long> managerPositionIds
     ) {
+        public OrgSave(String name, Long parent, Long manager, Long position, String phone,
+                       String description, String status, Integer version) {
+            this(name, parent, manager, position, phone, description, status, version, null);
+        }
     }
 
     public record PositionSave(

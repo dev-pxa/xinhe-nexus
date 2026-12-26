@@ -234,6 +234,7 @@ WHERE claim_id=? AND approval_round=? AND status='REJECTED' ORDER BY sequence_no
                     case PROFILE -> "档案变更";
                     case EXPENSE -> "费用报销";
                     case SALES -> "销售订单";
+                    case ERP -> "ERP 销售订单";
                 };
         String stage =
                 switch (e.node()) {
@@ -243,7 +244,7 @@ WHERE claim_id=? AND approval_round=? AND status='REJECTED' ORDER BY sequence_no
                     default -> "审核";
                 };
         boolean nudge = e.trigger() == ApprovalReminder.Trigger.NUDGE,
-                approved = "APPROVED".equals(e.node());
+                approved = "APPROVED".equals(e.node()) || "OPEN".equals(e.node());
         String title =
                 kind + (e.result() ? (approved ? "已通过" : "已驳回") : nudge ? " · 催办提醒" : "待" + stage);
         String intro;
@@ -259,6 +260,8 @@ WHERE claim_id=? AND approval_round=? AND status='REJECTED' ORDER BY sequence_no
         String fields = "**所属公司**　" + markdownValue(names.get("company"));
         if (node.documentNo() != null)
             fields += "\n**" + numberLabel + "**　" + markdownValue(node.documentNo());
+        if (!e.result() && node.totalAmount() != null)
+            fields += String.format(Locale.CHINA, "\n**总金额**　¥%,.2f", node.totalAmount());
         String time = e.result() ? node.actedAt() : node.submittedAt();
         if (time != null) fields += "\n**" + (e.result() ? "处理时间" : "提交时间") + "**　" + time;
         var button =

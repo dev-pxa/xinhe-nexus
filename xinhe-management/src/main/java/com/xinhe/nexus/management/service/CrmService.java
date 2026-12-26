@@ -476,6 +476,32 @@ public class CrmService {
     @Transactional(readOnly = true)
     public Map<String, Object> planItems(PlanPeriod frequency, ManagementUser user, int year, int month,
             int page, int pageSize, Long ownerId, LocalDate displayDay, Boolean completed) {
+        return planItems(frequency,user,year,month,page,pageSize,ownerId,displayDay,completed,false);
+    }
+
+    public List<Map<String,Object>> planOwners(ManagementUser user, PlanPeriod period) {
+        access(user,"crm:plan:view");
+        // Include owners of visible historical items even after a team transfer or departure.
+        var result = new java.util.LinkedHashMap<Long,Map<String,Object>>();
+        for (var row : dailyPlanAssignees(user,null))
+            result.put(((Number)row.get("id")).longValue(),row);
+        String sql = period.sql("""
+                SELECT DISTINCT employee.id,employee.display_name AS name,
+                  CASE WHEN employee.deleted_at IS NOT NULL OR employee.status<>'ENABLED'
+                       OR member.user_id IS NULL THEN '已离职' ELSE '其他可见计划' END AS department
+                """ + PLAN_ITEM_SOURCE + """
+                JOIN sys_user employee ON employee.id=COALESCE(i.assignee_user_id,source.owner_user_id)
+                LEFT JOIN sys_user_company member ON member.company_id=i.company_id AND member.user_id=employee.id
+                  AND member.status='ENABLED' AND member.deleted_at IS NULL
+                WHERE i.company_id=? AND employee.id<>? AND i.deleted_at IS NULL AND
+                """ + planItemScope(user) + " ORDER BY employee.display_name");
+        for (var row : db.queryForList(sql,user.companyId(),user.id()))
+            result.putIfAbsent(((Number)row.get("id")).longValue(),row);
+        return List.copyOf(result.values());
+    }
+
+    public Map<String,Object> planItems(PlanPeriod frequency, ManagementUser user, int year, int month,
+            int page, int pageSize, Long ownerId, LocalDate displayDay, Boolean completed, boolean effectiveOwner) {
         access(user, "crm:plan:view");
         if (year < 1 || year > 9999 || month < 1 || month > 12) {
             throw new ManagementException(HttpStatus.BAD_REQUEST, "请选择有效的计划月份");
@@ -487,7 +513,7 @@ public class CrmService {
         LocalDate lastDay = monthFilter.atEndOfMonth();
         boolean currentMonth = monthFilter.equals(YearMonth.from(today));
         int limit = Math.clamp(pageSize, 1, 100);
-        boolean ownFilter = ownerId != null && ownerId == user.id();
+        boolean ownFilter = !effectiveOwner && ownerId != null && ownerId == user.id();
         String ownerFilter = ownerId == null ? "" : ownFilter
                 ? " AND (source.owner_user_id=? OR i.assignee_user_id=?)"
                 : " AND COALESCE(i.assignee_user_id,source.owner_user_id)=?";
@@ -591,16 +617,8 @@ public class CrmService {
     }
 
     private String managesPlanOrg(ManagementUser user) {
-        return """
-                (managed.manager_user_id=%1$d OR EXISTS (
-                    SELECT 1 FROM sys_user_position manager
-                    JOIN sys_position manager_position
-                      ON manager_position.company_id=manager.company_id AND manager_position.id=manager.position_id
-                    WHERE manager.company_id=managed.company_id AND manager.user_id=%1$d
-                      AND manager.position_id=managed.manager_position_id
-                      AND manager.status='ENABLED' AND manager.deleted_at IS NULL
-                      AND manager_position.status='ENABLED' AND manager_position.deleted_at IS NULL))
-                """.formatted(user.id());
+        return "EXISTS (SELECT 1 FROM org_active_manager m WHERE m.company_id=managed.company_id "
+                + "AND m.org_unit_id=managed.id AND m.user_id=" + user.id() + ")";
     }
 
     private List<Map<String, Object>> dailyPlanAssignees(ManagementUser user, Long assigneeId) {
@@ -1111,7 +1129,7 @@ public class CrmService {
         // 负责人岗位只要仍保留历史关系即可用于定位客户原组织；删除用户会把岗位置为
         // DISABLED，但不删除该关系。查看者自己的负责人关系仍必须是 ENABLED，避免
         // 离任部门负责人继续凭旧岗位查看团队客户。
-        return "(c.owner_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position op JOIN sys_position opos ON opos.id=op.position_id JOIN sys_org_unit emporg ON emporg.id=opos.org_unit_id JOIN sys_org_unit mgrorg ON mgrorg.company_id=emporg.company_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%') WHERE op.company_id=c.company_id AND op.user_id=c.owner_user_id AND op.deleted_at IS NULL AND (mgrorg.manager_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position mp WHERE mp.company_id=mgrorg.company_id AND mp.user_id="+u.id()+" AND mp.position_id=mgrorg.manager_position_id AND mp.status='ENABLED' AND mp.deleted_at IS NULL))))";
+        return "(c.owner_user_id="+u.id()+" OR EXISTS(SELECT 1 FROM sys_user_position op JOIN sys_position opos ON opos.id=op.position_id JOIN sys_org_unit emporg ON emporg.id=opos.org_unit_id JOIN sys_org_unit mgrorg ON mgrorg.company_id=emporg.company_id AND emporg.org_path LIKE CONCAT(mgrorg.org_path,'%') WHERE op.company_id=c.company_id AND op.user_id=c.owner_user_id AND op.deleted_at IS NULL AND EXISTS(SELECT 1 FROM org_active_manager m WHERE m.company_id=mgrorg.company_id AND m.org_unit_id=mgrorg.id AND m.user_id="+u.id()+")))";
     }
     private String planScope(ManagementUser user) {
         // 负责人范围与计划指派使用同一组织关系，历史计划仍按创建时记录的归属组织查询。

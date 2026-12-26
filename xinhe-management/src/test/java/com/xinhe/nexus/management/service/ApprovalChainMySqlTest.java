@@ -74,6 +74,78 @@ class ApprovalChainMySqlTest {
                 """);
     }
 
+    private void seedManagers() {
+        seed();
+        db.update("INSERT INTO sys_position(id,company_id,org_unit_id,position_code,position_name) VALUES (12003,12000,12001,'VICE','副经理')");
+        db.update("INSERT INTO sys_org_manager_position(company_id,org_unit_id,position_id) VALUES (12000,12001,12001),(12000,12001,12003)");
+        db.update("""
+                INSERT INTO sys_user_position(company_id,user_id,position_id)
+                VALUES (12000,12005,12003),(12000,12004,12003)
+                """);
+    }
+
+    @Test
+    void managersAreUniqueAcrossPositionsAndPersonalAssignmentsAndSkipTheirOwnDepartment() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seedManagers();
+            var people = OrganizationApprovers.nearestAll(db,12000,EMPLOYEE.id(),null);
+            assertEquals("部门负责人、财务（任一人审批）", OrganizationApprovers.names(people));
+            assertEquals("公司管理员", OrganizationApprovers.names(OrganizationApprovers.nearestAll(db,12000,HEAD.id(),null)));
+            assertEquals("财务", OrganizationApprovers.names(OrganizationApprovers.nearestAll(db,12000,EMPLOYEE.id(),"oa:expense:approve")));
+            OrganizationApprovers.snapshot(db,12000,"EXPENSE",100,EMPLOYEE.id(),people,null);
+            db.update("UPDATE sys_user SET status='ENABLED' WHERE id=12004");
+            assertFalse(OrganizationApprovers.accepts(db,12000,"EXPENSE",100,12004,true));
+            db.update("UPDATE sys_user_position SET status='DISABLED' WHERE user_id=12005");
+            assertFalse(OrganizationApprovers.accepts(db,12000,"EXPENSE",100,12005,true));
+            assertTrue(OrganizationApprovers.accepts(db,12000,"EXPENSE",100,HEAD.id(),false));
+            assertFalse(OrganizationApprovers.accepts(db,12000,"EXPENSE",100,ADMIN.id(),false));
+        });
+    }
+
+    @Test
+    void secondManagerCanRejectOnceAndOnlyActualReviewerIsRecorded() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seedManagers();
+            long id = claim(EMPLOYEE);
+            expense.submit(EMPLOYEE,id,version(EMPLOYEE,id));
+            int before = version(EMPLOYEE,id);
+            assertEquals(1,expense.listPending(HEAD).size());
+            assertEquals(1,expense.listPending(FINANCE).size());
+            expense.review(FINANCE,id,"REJECT","缺少凭证",before);
+            assertThrows(ManagementException.class, () -> expense.review(HEAD,id,"APPROVE","",before));
+            assertTrue(expense.listPending(HEAD).isEmpty());
+            assertTrue(expense.listPending(FINANCE).isEmpty());
+            assertEquals("REJECTED",expense.detail(EMPLOYEE,id).get("status"));
+            assertEquals(FINANCE.id(),db.queryForObject("SELECT reviewer_user_id FROM oa_expense_approval_node WHERE claim_id=? AND status='REJECTED'",Long.class,id));
+        });
+    }
+
+    @Test
+    void onlyReassignWhenAllOriginalManagersAreIneligible() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seedManagers();
+            long id = claim(EMPLOYEE);
+            expense.submit(EMPLOYEE,id,version(EMPLOYEE,id));
+            var events = new java.util.ArrayList<Object>();
+            var recovery = new OrgReviewRecovery(db,tx.getTransactionManager(),events::add);
+            db.update("UPDATE sys_user SET status='DISABLED' WHERE id=12002");
+            recovery.recover();
+            assertTrue(events.isEmpty());
+            assertEquals(1,expense.listPending(FINANCE).size());
+            db.update("UPDATE sys_user_position SET status='DISABLED' WHERE user_id=12005");
+            recovery.recover();
+            recovery.recover();
+            assertEquals(1,events.size());
+            assertEquals(1,expense.listPending(ADMIN).size());
+            assertTrue(expense.listPending(FINANCE).isEmpty());
+            expense.review(ADMIN,id,"APPROVE","",version(EMPLOYEE,id));
+            assertEquals("APPROVED",expense.detail(EMPLOYEE,id).get("status"));
+        });
+    }
+
     private long claim(ManagementUser user) {
         var created=expense.create(user);
         long id=((Number)created.get("id")).longValue();

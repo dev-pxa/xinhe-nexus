@@ -140,7 +140,7 @@ public class ManagementSystemService {
 
     public List<Map<String, Object>> listOrganizations(ManagementUser actor, Long requestedCompanyId) {
         long companyId = resolveCompany(actor, requestedCompanyId);
-        return jdbcTemplate.queryForList("""
+        var rows = jdbcTemplate.queryForList("""
                 SELECT o.id, o.company_id AS companyId, o.parent_id AS parentId,
                        o.org_code AS orgCode, o.org_name AS orgName, o.org_path AS orgPath,
                        o.org_level AS orgLevel, o.manager_user_id AS managerUserId,
@@ -161,6 +161,25 @@ public class ManagementSystemService {
                 WHERE o.company_id = ? AND o.deleted_at IS NULL
                 ORDER BY o.org_level, o.org_name, o.created_at
                 """, companyId);
+        var jobs = jdbcTemplate.queryForList("""
+                SELECT p.org_unit_id AS orgId,p.id,p.position_name AS name,p.position_code AS code
+                FROM org_manager_jobs j JOIN sys_position p ON p.company_id=j.company_id AND p.id=j.position_id
+                AND p.org_unit_id=j.org_unit_id WHERE j.company_id=? AND p.deleted_at IS NULL ORDER BY p.id
+                """,companyId);
+        var managers = jdbcTemplate.queryForList("""
+                SELECT org_unit_id AS orgId,user_id AS id,display_name AS name,position_id AS positionId
+                FROM org_active_manager WHERE company_id=? ORDER BY user_id
+                """,companyId);
+        for (var row : rows) {
+            var selected = jobs.stream().filter(j -> j.get("orgId").equals(row.get("id"))).toList();
+            row.put("managerPositions", selected);
+            row.put("managerPositionIds", selected.stream().map(j -> j.get("id")).toList());
+            var people = new LinkedHashMap<Object,Map<String,Object>>();
+            managers.stream().filter(m -> m.get("orgId").equals(row.get("id")))
+                    .forEach(m -> people.put(m.get("id"),m));
+            row.put("managers",people.values());
+        }
+        return rows;
     }
 
     @Transactional
@@ -168,7 +187,7 @@ public class ManagementSystemService {
         requireManager(actor, "system:org:create");
         long companyId = resolveCompany(actor, requestedCompanyId);
         String contactPhone = normalizeContactPhone(body.contactPhone());
-        if (body.managerPositionId() != null) {
+        if (body.managerPositionId() != null || (body.managerPositionIds()!=null && !body.managerPositionIds().isEmpty())) {
             throw badRequest("新建组织暂不能设置负责人，请先创建岗位后编辑组织");
         }
         ParentOrg parent = parentOrganization(companyId, body.parentId());
@@ -200,16 +219,31 @@ public class ManagementSystemService {
         Map<String, Object> org = organization(id);
         long companyId = ((Number) org.get("companyId")).longValue();
         resolveCompany(actor, companyId);
-        validateManagerPosition(companyId, id, body.managerPositionId());
+        var current = jdbcTemplate.queryForList("SELECT position_id FROM org_manager_jobs WHERE company_id=? AND org_unit_id=? ORDER BY position_id",Long.class,companyId,id);
+        if (body.managerPositionIds()==null && current.size()>1)
+            throw badRequest("当前部门有多个负责人岗位，请刷新后使用多岗位设置");
+        List<Long> selected = body.managerPositionIds()!=null ? body.managerPositionIds()
+                : body.managerPositionId()==null ? List.of() : List.of(body.managerPositionId());
+        if (selected.stream().anyMatch(java.util.Objects::isNull) || selected.stream().distinct().count()!=selected.size())
+            throw badRequest("负责人岗位不能为空或重复");
+        if (!selected.isEmpty() && body.managerUserId()!=null &&
+                (!selected.stream().sorted().toList().equals(current) || !body.managerUserId().equals(
+                  jdbcTemplate.queryForObject("SELECT manager_user_id FROM sys_org_unit WHERE id=?",Long.class,id))))
+            throw badRequest("请确认解除个人负责人设置后再选择岗位");
+        for (long position : selected.stream().sorted().toList()) validateManagerPosition(companyId,id,position);
         int expectedVersion = body.version() == null ? -1 : body.version();
         int changed = jdbcTemplate.update("""
                 UPDATE sys_org_unit
                 SET org_name = ?, manager_user_id = ?, manager_position_id = ?, contact_phone = ?, description = ?, status = ?,
                     version = version + 1, updated_by = ?
                 WHERE id = ? AND company_id = ? AND version = ? AND deleted_at IS NULL
-                """, required(body.orgName(), "组织名称"), body.managerUserId(), body.managerPositionId(),
+                """, required(body.orgName(), "组织名称"), body.managerUserId(), selected.size()==1 ? selected.getFirst() : null,
                 contactPhone, trim(body.description()), status(body.status()), actor.id(), id, companyId, expectedVersion);
         requireUpdated(changed);
+        jdbcTemplate.update("DELETE FROM sys_org_manager_position WHERE company_id=? AND org_unit_id=?",companyId,id);
+        for (long position : selected)
+            jdbcTemplate.update("INSERT INTO sys_org_manager_position(company_id,org_unit_id,position_id,created_by) VALUES(?,?,?,?)",
+                    companyId,id,position,actor.id());
         Long currentParent = asNullableLong(org.get("parentId"));
         if (currentParent == null && body.parentId() != null) {
             throw badRequest("公司根组织不能移动");
@@ -256,7 +290,7 @@ public class ManagementSystemService {
 
     public List<Map<String, Object>> listPositions(ManagementUser actor, Long requestedCompanyId, Long orgUnitId) {
         long companyId = resolveCompany(actor, requestedCompanyId);
-        return jdbcTemplate.queryForList("""
+        var positions = jdbcTemplate.queryForList("""
                 SELECT p.id, p.company_id AS companyId, p.org_unit_id AS orgUnitId,
                        o.org_name AS orgName, p.position_code AS positionCode,
                        p.position_name AS positionName, p.responsibilities, p.status, p.version,
@@ -275,6 +309,19 @@ public class ManagementSystemService {
                          p.created_at, p.updated_at
                 ORDER BY o.org_name, p.position_name, p.created_at
                 """, companyId, orgUnitId, orgUnitId);
+        if (orgUnitId != null) {
+            var members = jdbcTemplate.queryForList("""
+                    SELECT up.position_id AS positionId,u.id,u.display_name AS name FROM sys_user_position up
+                    JOIN sys_position p ON p.id=up.position_id AND p.company_id=up.company_id
+                    JOIN sys_user u ON u.id=up.user_id AND u.status='ENABLED' AND u.deleted_at IS NULL
+                    JOIN sys_user_company uc ON uc.user_id=u.id AND uc.company_id=up.company_id
+                    WHERE up.company_id=? AND p.org_unit_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL
+                    AND uc.status='ENABLED' AND uc.deleted_at IS NULL ORDER BY u.id
+                    """,companyId,orgUnitId);
+            for (var position : positions) position.put("members", members.stream()
+                    .filter(m -> m.get("positionId").equals(position.get("id"))).toList());
+        }
+        return positions;
     }
 
     @Transactional
@@ -302,6 +349,10 @@ public class ManagementSystemService {
         long companyId = positionCompany(id);
         resolveCompany(actor, companyId);
         organizationInCompany(companyId, body.orgUnitId());
+        Long previousOrg = jdbcTemplate.queryForObject("SELECT org_unit_id FROM sys_position WHERE id=? AND company_id=? FOR UPDATE",
+                Long.class,id,companyId);
+        if ((!body.orgUnitId().equals(previousOrg) || !"ENABLED".equals(status(body.status()))) && managerPosition(companyId,id))
+            throw badRequest("该岗位是部门负责人岗位，请先解除关联再停用或调整部门");
         int changed = jdbcTemplate.update("""
                 UPDATE sys_position
                 SET org_unit_id = ?, position_name = ?, responsibilities = ?, status = ?,
@@ -315,18 +366,28 @@ public class ManagementSystemService {
         audit(actor, companyId, "POSITION", "UPDATE", id);
     }
 
+    private boolean managerPosition(long companyId,long position) {
+        return count("""
+            SELECT COUNT(*) FROM org_manager_jobs j JOIN sys_org_unit o ON o.company_id=j.company_id AND o.id=j.org_unit_id
+            WHERE j.company_id=? AND j.position_id=? AND o.deleted_at IS NULL
+            """, companyId, position)>0;
+    }
+
     public Map<String, Object> positionDeleteImpact(ManagementUser actor, long id) {
         long companyId = positionCompany(id);
         resolveCompany(actor, companyId);
         int users = count("SELECT COUNT(*) FROM sys_user_position WHERE company_id = ? AND position_id = ? AND status = 'ENABLED' AND deleted_at IS NULL",
                 companyId, id);
-        return Map.of("users", users, "canDelete", users == 0);
+        boolean manager = managerPosition(companyId,id);
+        return Map.of("users", users, "managerPosition",manager,"canDelete", users == 0 && !manager);
     }
 
     @Transactional
     public void deletePosition(ManagementUser actor, long id) {
         requireManager(actor, "system:position:delete");
+        jdbcTemplate.queryForObject("SELECT id FROM sys_position WHERE id=? FOR UPDATE",Long.class,id);
         Map<String, Object> impact = positionDeleteImpact(actor, id);
+        if (Boolean.TRUE.equals(impact.get("managerPosition"))) throw badRequest("请先解除部门负责人岗位关联");
         if (!Boolean.TRUE.equals(impact.get("canDelete"))) {
             throw badRequest("该岗位仍有用户，不能删除");
         }
@@ -384,7 +445,7 @@ public class ManagementSystemService {
                     WHERE pp.company_id=? AND pp.position_id=? ORDER BY pp.permission_id
                     """ + suffix,company,position);
             if(!actor.roles().contains("COMPANY_ADMIN") && !actor.permissions().contains("*") &&
-                (position.equals(asNullableLong(job.get("manager_position_id"))) ||
+                (managerPosition(company,position) ||
                  permissions.stream().anyMatch(r->!actor.permissions().contains(r.get("permission_code")))))
                 throw new ManagementException(HttpStatus.FORBIDDEN,"不能授予超出本人权限范围的岗位");
             state.append(position).append(job).append(parents).append(permissions);
@@ -949,7 +1010,7 @@ public class ManagementSystemService {
         if (count("""
                 SELECT COUNT(*) FROM sys_position
                 WHERE id = ? AND company_id = ? AND org_unit_id = ?
-                  AND status = 'ENABLED' AND deleted_at IS NULL
+                  AND status = 'ENABLED' AND deleted_at IS NULL FOR UPDATE
                 """, positionId, companyId, orgUnitId) == 0) {
             throw badRequest("负责人必须选择当前组织下的有效岗位");
         }

@@ -81,10 +81,11 @@ public class ExpenseService {
                 LEFT JOIN sys_org_unit o ON o.id = c.applicant_org_id
                 WHERE c.company_id = ? AND c.deleted_at IS NULL
                   AND c.applicant_user_id <> ?
-                  AND ((c.status = 'PENDING' AND c.current_reviewer_id = ?)
-                       OR (c.status = 'REVIEWING' AND ? = 1 AND (c.current_reviewer_id IS NULL OR c.current_reviewer_id=?)))
+                  AND ((c.status = 'PENDING' AND %s)
+                       OR (c.status = 'REVIEWING' AND ? = 1 AND (c.current_reviewer_id IS NULL OR %1$s)))
                 ORDER BY c.submitted_at, c.id
-                """, user.companyId(), user.id(), user.id(), finalApprover ? 1 : 0, user.id());
+                """.formatted(OrganizationApprovers.scope("EXPENSE","c",String.valueOf(user.id()),"c.current_reviewer_id="+user.id())),
+                user.companyId(), user.id(), finalApprover ? 1 : 0);
     }
 
     public Map<String, Object> detail(ManagementUser user, long claimId) {
@@ -206,10 +207,13 @@ public class ExpenseService {
         if (finals.isEmpty()) {
             throw new IllegalArgumentException("未找到可用的报销最终审批人，请在权限配置中授予“报销最终审批”权限");
         }
-        var route = approvalPreview(user.companyId(), user.id(), finals);
+        var managers = OrganizationApprovers.nearestAll(jdbcTemplate,user.companyId(),user.id(),null);
+        var route = approvalPreview(user.companyId(), user.id(), finals, managers);
         var firstNode = route.getFirst();
         var activeNode = "SKIPPED".equals(firstNode.get("status")) ? route.get(1) : firstNode;
         String status = "FINAL_APPROVER".equals(activeNode.get("nodeType")) ? "REVIEWING" : "PENDING";
+        OrganizationApprovers.snapshot(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),managers,
+                "REVIEWING".equals(status) ? "oa:expense:approve" : null);
         int nextRound = ((Number) claim.get("approvalRound")).intValue() + 1;
         for (Map<String, Object> node : route) {
             jdbcTemplate.update("""
@@ -284,12 +288,12 @@ public class ExpenseService {
         String status = (String) claim.get("status");
         Long currentReviewer = claim.get("current_reviewer_id") == null ? null : ((Number) claim.get("current_reviewer_id")).longValue();
         if ("PENDING".equals(status)) {
-            if (currentReviewer == null || currentReviewer != user.id()) {
+            if (!OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),currentReviewer != null && currentReviewer == user.id())) {
                 throw new ManagementException(HttpStatus.FORBIDDEN, "当前报销单不在你的审核节点");
             }
         } else if ("REVIEWING".equals(status)) {
             requireFinalApprovePermission(user);
-            if (currentReviewer != null && currentReviewer != user.id()) {
+            if (currentReviewer != null && !OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),currentReviewer == user.id())) {
                 throw new ManagementException(HttpStatus.FORBIDDEN, "当前报销单不在你的审核节点");
             }
         } else {
@@ -305,10 +309,17 @@ public class ExpenseService {
                 """, Long.class, claimId, claim.get("approval_round"), nodeType);
         int nodeUpdated = jdbcTemplate.update("""
                 UPDATE oa_expense_approval_node
-                SET status = ?, opinion = ?, acted_at = NOW(), reviewer_user_id = ?, reviewer_name_snapshot = ?
+                SET status = ?, opinion = ?, acted_at = NOW(), reviewer_user_id = ?, reviewer_name_snapshot = ?,
+                    reviewer_position_id=IF(node_type='DEPARTMENT_MANAGER',
+                     (SELECT up.position_id FROM sys_user_position up WHERE up.company_id=? AND up.user_id=?
+                      AND up.status='ENABLED' AND up.deleted_at IS NULL LIMIT 1),reviewer_position_id),
+                    reviewer_position_name_snapshot=IF(node_type='DEPARTMENT_MANAGER',
+                     (SELECT p.position_name FROM sys_user_position up JOIN sys_position p ON p.id=up.position_id
+                      WHERE up.company_id=? AND up.user_id=? AND up.status='ENABLED' AND up.deleted_at IS NULL LIMIT 1),
+                     reviewer_position_name_snapshot)
                 WHERE id = ? AND status = 'PENDING'
                 """, "APPROVE".equals(action) ? "APPROVED" : "REJECTED", trim(opinion),
-                user.id(), user.name(), nodeId);
+                user.id(), user.name(),user.companyId(),user.id(),user.companyId(),user.id(),nodeId);
         if (nodeUpdated != 1) throw conflict();
         if ("REJECT".equals(action)) {
             int updated = jdbcTemplate.update("""
@@ -406,11 +417,13 @@ public class ExpenseService {
         long reviewer = row.get("currentReviewerId") == null ? -1 : ((Number) row.get("currentReviewerId")).longValue();
         long claimId = ((Number) row.get("claimId")).longValue();
         boolean historicalReviewer = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM oa_expense_approval_node WHERE claim_id = ? AND reviewer_user_id = ?",
+                "SELECT COUNT(*) FROM oa_expense_approval_node WHERE claim_id = ? AND reviewer_user_id = ? AND acted_at IS NOT NULL",
                 Long.class, claimId, user.id()) > 0;
         boolean finalReviewer = "REVIEWING".equals(row.get("status")) && canFinalApprove(user)
-                && (row.get("currentReviewerId") == null || reviewer == user.id());
-        if (applicant != user.id() && reviewer != user.id() && !historicalReviewer && !finalReviewer
+                && (row.get("currentReviewerId") == null || OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),reviewer == user.id()));
+        boolean currentManager = "PENDING".equals(row.get("status")) &&
+                OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),reviewer==user.id());
+        if (applicant != user.id() && !currentManager && !historicalReviewer && !finalReviewer
                 && !user.roles().contains("COMPANY_ADMIN") && !user.roles().contains("PLATFORM_ADMIN")) {
             throw new ManagementException(HttpStatus.FORBIDDEN, "无权查看该附件");
         }
@@ -455,11 +468,13 @@ public class ExpenseService {
         long applicant = ((Number) row.get("applicantUserId")).longValue();
         long currentReviewer = row.get("currentReviewerId") == null ? -1 : ((Number) row.get("currentReviewerId")).longValue();
         boolean historicalReviewer = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM oa_expense_approval_node WHERE claim_id = ? AND reviewer_user_id = ?",
+                "SELECT COUNT(*) FROM oa_expense_approval_node WHERE claim_id = ? AND reviewer_user_id = ? AND acted_at IS NOT NULL",
                 Long.class, claimId, user.id()) > 0;
         boolean finalReviewer = "REVIEWING".equals(row.get("status")) && canFinalApprove(user)
-                && (row.get("currentReviewerId") == null || currentReviewer == user.id());
-        if (applicant != user.id() && currentReviewer != user.id() && !historicalReviewer && !finalReviewer
+                && (row.get("currentReviewerId") == null || OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),currentReviewer == user.id()));
+        boolean currentManager = "PENDING".equals(row.get("status")) &&
+                OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",claimId,user.id(),currentReviewer==user.id());
+        if (applicant != user.id() && !currentManager && !historicalReviewer && !finalReviewer
                 && !user.roles().contains("COMPANY_ADMIN") && !user.roles().contains("PLATFORM_ADMIN")) {
             throw new ManagementException(HttpStatus.FORBIDDEN, "无权查看该报销单");
         }
@@ -512,11 +527,12 @@ public class ExpenseService {
         long applicant = ((Number) claim.get("applicantUserId")).longValue();
         if (applicant == user.id()) return false;
         if ("PENDING".equals(claim.get("status"))) {
-            return claim.get("currentReviewerId") != null
-                    && ((Number) claim.get("currentReviewerId")).longValue() == user.id();
+            return OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",((Number)claim.get("id")).longValue(),user.id(),
+                    claim.get("currentReviewerId")!=null && ((Number)claim.get("currentReviewerId")).longValue()==user.id());
         }
         return "REVIEWING".equals(claim.get("status")) && canFinalApprove(user)
-                && (claim.get("currentReviewerId") == null || ((Number) claim.get("currentReviewerId")).longValue() == user.id());
+                && (claim.get("currentReviewerId") == null || OrganizationApprovers.accepts(jdbcTemplate,user.companyId(),"EXPENSE",
+                        ((Number)claim.get("id")).longValue(),user.id(),((Number) claim.get("currentReviewerId")).longValue() == user.id()));
     }
 
     boolean canFinalApprove(ManagementUser user) {
@@ -534,11 +550,11 @@ public class ExpenseService {
     private String extension(String name) { if (name == null || !name.contains(".")) return ""; return name.substring(name.lastIndexOf('.')).toLowerCase(); }
 
     private List<Map<String, Object>> approvalPreview(long companyId, long applicantUserId) {
-        return approvalPreview(companyId, applicantUserId, finalApprovers(companyId, applicantUserId));
+        return approvalPreview(companyId, applicantUserId, finalApprovers(companyId, applicantUserId), OrganizationApprovers.nearestAll(jdbcTemplate, companyId, applicantUserId, null));
     }
 
-    private List<Map<String, Object>> approvalPreview(long companyId, long applicantUserId, List<Map<String, Object>> finals) {
-        var superior = OrganizationApprovers.nearest(jdbcTemplate, companyId, applicantUserId, null);
+    private List<Map<String, Object>> approvalPreview(long companyId, long applicantUserId, List<Map<String, Object>> finals, List<Map<String,Object>> managers) {
+        var superior = managers.isEmpty()?null:managers.getFirst();
         List<Map<String,Object>> nodes = new ArrayList<>();
         Map<String,Object> manager = new java.util.LinkedHashMap<>();
         manager.put("id", -1);
@@ -558,12 +574,12 @@ public class ExpenseService {
             manager.put("applicantOrgId", superior.get("applicantOrgId"));
             manager.put("orgName", superior.get("orgName"));
             manager.put("reviewerUserId", superior.get("id"));
-            manager.put("reviewerName", superior.get("name"));
+            manager.put("reviewerName", OrganizationApprovers.names(managers));
             manager.put("reviewerPositionId", superior.get("managerPositionId"));
             manager.put("reviewerPositionName", superior.get("reviewerPositionName"));
             boolean finalReviewer = finals.stream().anyMatch(row ->
                     ((Number)row.get("userId")).longValue() == ((Number)superior.get("id")).longValue());
-            if (finalReviewer) {
+            if (finalReviewer && managers.size()==1) {
                 manager.put("nodeType", "FINAL_APPROVER");
                 manager.put("reviewerPositionName", "报销最终审批");
                 return List.of(manager);

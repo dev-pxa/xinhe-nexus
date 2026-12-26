@@ -85,6 +85,7 @@ class AttendanceServiceAuthorizationTest {
                         java.math.BigDecimal.valueOf(12), "BROWSER_GPS", null, null),
                 null);
 
+        org.junit.jupiter.api.Assertions.assertEquals("UNKNOWN", ((AttendanceRanges.Result) result.remove("locationResult")).rangeStatus());
         org.junit.jupiter.api.Assertions.assertEquals(summary, result);
         InOrder order = inOrder(db);
         order.verify(db).queryForList(contains("SELECT id FROM sys_user_company"), any(Object[].class));

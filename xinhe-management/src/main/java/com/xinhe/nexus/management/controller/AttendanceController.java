@@ -4,6 +4,8 @@ import com.xinhe.nexus.common.api.ApiResponse;
 import com.xinhe.nexus.management.auth.AuthConstants;
 import com.xinhe.nexus.management.auth.ManagementUser;
 import com.xinhe.nexus.management.service.AttendanceService;
+import com.xinhe.nexus.management.service.AttendanceRanges;
+import org.springframework.web.bind.annotation.PutMapping;
 import com.xinhe.nexus.management.service.AttendanceService.CorrectionInput;
 import com.xinhe.nexus.management.service.AttendanceService.PunchInput;
 import jakarta.servlet.http.HttpServletRequest;
@@ -24,8 +26,28 @@ import org.springframework.web.bind.annotation.RestController;
 public class AttendanceController {
     private final AttendanceService service;
 
-    public AttendanceController(AttendanceService service) {
+    private final AttendanceRanges ranges;
+
+    public AttendanceController(AttendanceService service, AttendanceRanges ranges) {
+        this.ranges = ranges;
         this.service = service;
+    }
+
+    @GetMapping("/range")
+    public ApiResponse<AttendanceRanges.Config> range(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user) {
+        return ApiResponse.success(ranges.read(user));
+    }
+
+    @PutMapping("/range")
+    public ApiResponse<AttendanceRanges.Config> saveRange(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @RequestBody AttendanceRanges.Input input) {
+        return ApiResponse.success(ranges.save(user,input));
+    }
+
+    @PostMapping("/range/preview")
+    public ApiResponse<AttendanceRanges.Result> preview(@RequestAttribute(AuthConstants.CURRENT_USER_ATTRIBUTE) ManagementUser user,
+            @RequestBody PunchInput input, @RequestParam(required=false) String forTime) {
+        return ApiResponse.success(service.preview(user,input,forTime));
     }
 
     @PostMapping("/punch")
@@ -60,9 +82,10 @@ public class AttendanceController {
             @RequestParam(required = false) Long userId,
             @RequestParam(required = false) Long orgUnitId,
             @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String locationFilter,
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int pageSize) {
-        return ApiResponse.success(service.listAll(user, companyId, from, to, userId, orgUnitId, keyword, page, pageSize));
+        return ApiResponse.success(service.listAll(user, companyId, from, to, userId, orgUnitId, keyword, page, pageSize, locationFilter));
     }
 
     @GetMapping("/records/punches")

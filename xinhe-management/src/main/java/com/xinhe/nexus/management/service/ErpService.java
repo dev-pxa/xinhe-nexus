@@ -16,7 +16,24 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ErpService {
     private final JdbcTemplate db;
-    public ErpService(JdbcTemplate db) { this.db = db; }
+    private final org.springframework.context.ApplicationEventPublisher events;
+    public ErpService(JdbcTemplate db) { this(db, event -> {}); }
+    @org.springframework.beans.factory.annotation.Autowired
+    public ErpService(JdbcTemplate db, org.springframework.context.ApplicationEventPublisher events) {
+        this.db=db;
+        this.events=events;
+    }
+
+    private String pendingScope(ManagementUser actor) {
+        return OrganizationApprovers.scope("ERP","o",String.valueOf(actor.id()),"o.approver_user_id="+actor.id());
+    }
+
+    private void notifyOrder(long company, long id, boolean result) {
+        var row=db.queryForMap("SELECT status,version FROM erp_sales_order WHERE company_id=? AND id=?",company,id);
+        events.publishEvent(new ApprovalReminder(company, ApprovalCenterService.Kind.ERP,id,(String)row.get("status"),
+                result ? ApprovalReminder.Trigger.RESULT : ApprovalReminder.Trigger.AUTOMATIC,
+                ((Number)row.get("version")).intValue()));
+    }
 
     public List<Map<String, Object>> products(ManagementUser actor, String productCode, String productName,
                                                String model, String specification, Long categoryId, String status) {
@@ -123,9 +140,9 @@ public class ErpService {
         require(actor, "erp:sales-order:view");
         if (pendingOnly) {
             require(actor, "erp:sales-order:approve");
-            return db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.status,o.total_amount totalAmount,o.created_at createdAt,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.company_id=? AND o.approver_user_id=? AND o.created_by<>? AND o.status='PENDING_APPROVAL' ORDER BY o.created_at", actor.companyId(), actor.id(), actor.id());
+            return db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.status,o.total_amount totalAmount,o.created_at createdAt,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.company_id=? AND "+pendingScope(actor)+" AND o.created_by<>? AND o.status='PENDING_APPROVAL' ORDER BY o.created_at", actor.companyId(), actor.id());
         }
-        return db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.status,o.total_amount totalAmount,o.created_at createdAt,o.approval_comment approvalComment,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.company_id=? AND (o.created_by=? OR o.approver_user_id=?) ORDER BY o.created_at DESC", actor.companyId(), actor.id(), actor.id());
+        return db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.status,o.total_amount totalAmount,o.created_at createdAt,o.approval_comment approvalComment,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.company_id=? AND (o.created_by=? OR (o.status='PENDING_APPROVAL' AND "+pendingScope(actor)+") OR (o.status<>'PENDING_APPROVAL' AND o.approver_user_id=?)) ORDER BY o.created_at DESC", actor.companyId(), actor.id(), actor.id());
     }
 
     /** 订单详情仅向申请人和当前审批负责人开放，供详情页完整展示审核依据。 */
@@ -137,7 +154,7 @@ public class ErpService {
                 && !actor.permissions().contains("erp:sales-order:create")) {
             throw new ManagementException(HttpStatus.FORBIDDEN, "没有查看订单的权限");
         }
-        List<Map<String, Object>> matches = db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.contact_name contactName,o.phone,o.shipping_address shippingAddress,o.expected_delivery_date expectedDeliveryDate,o.status,o.total_amount totalAmount,o.remark,o.approval_comment approvalComment,o.created_at createdAt,o.approved_at approvedAt,o.created_by creatorUserId,o.approver_user_id approverUserId,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.id=? AND o.company_id=? AND (o.created_by=? OR o.approver_user_id=?)", id, actor.companyId(), actor.id(), actor.id());
+        List<Map<String, Object>> matches = db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.contact_name contactName,o.phone,o.shipping_address shippingAddress,o.expected_delivery_date expectedDeliveryDate,o.status,o.total_amount totalAmount,o.remark,o.approval_comment approvalComment,o.created_at createdAt,o.approved_at approvedAt,o.version,o.created_by creatorUserId,o.approver_user_id approverUserId,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.id=? AND o.company_id=? AND (o.created_by=? OR (o.status='PENDING_APPROVAL' AND "+pendingScope(actor)+") OR (o.status<>'PENDING_APPROVAL' AND o.approver_user_id=?))", id, actor.companyId(), actor.id(), actor.id());
         if (matches.isEmpty()) throw new ManagementException(HttpStatus.NOT_FOUND, "订单不存在或无权查看");
         Map<String, Object> order = matches.get(0);
         order.put("lines", db.queryForList("SELECT line_no lineNo,product_id productId,product_code_snapshot productCode,product_name_snapshot productName,category_name_snapshot categoryName,product_model_snapshot model,product_specification_snapshot specification,quantity,unit_price unitPrice,amount FROM erp_sales_order_line WHERE order_id=? AND company_id=? ORDER BY line_no", id, actor.companyId()));
@@ -151,7 +168,8 @@ public class ErpService {
         String phone = required(body.phone(), "联系电话");
         String shippingAddress = required(body.shippingAddress(), "收货地址");
         if (body.lines() == null || body.lines().isEmpty()) throw bad("请至少添加一条商品明细");
-        long approver = departmentApprover(actor);
+        var candidates = departmentApprovers(actor);
+        long approver = ((Number)candidates.getFirst().get("id")).longValue();
         GeneratedKeyHolder key = new GeneratedKeyHolder();
         db.update(c -> { var ps = c.prepareStatement("INSERT INTO erp_sales_order(company_id,application_no,customer_name,contact_name,phone,shipping_address,expected_delivery_date,status,total_amount,remark,approver_user_id,created_by,updated_by) VALUES(?,'PENDING',?,?,?,?,?,'PENDING_APPROVAL',0,?,?,?,?)", Statement.RETURN_GENERATED_KEYS); ps.setLong(1, actor.companyId()); ps.setString(2, customer); ps.setString(3, blank(body.contactName())); ps.setString(4, phone); ps.setString(5, shippingAddress); ps.setObject(6, body.expectedDeliveryDate()); ps.setString(7, blank(body.remark())); ps.setLong(8, approver); ps.setLong(9, actor.id()); ps.setLong(10, actor.id()); return ps; }, key);
         long id = key.getKey().longValue();
@@ -170,6 +188,8 @@ public class ErpService {
         }
         db.update("UPDATE erp_sales_order SET total_amount=? WHERE id=?", total, id);
         db.update("INSERT INTO erp_sales_order_approval(company_id,order_id,approver_user_id) VALUES(?,?,?)", actor.companyId(), id, approver);
+        OrganizationApprovers.snapshot(db,actor.companyId(),"ERP",id,actor.id(),candidates,"erp:sales-order:approve");
+        notifyOrder(actor.companyId(),id,false);
         return db.queryForMap("SELECT id,application_no applicationNo,status,total_amount totalAmount,approver_user_id approverUserId FROM erp_sales_order WHERE id=?", id);
     }
 
@@ -194,8 +214,12 @@ public class ErpService {
             total = total.add(amount);
             db.update("INSERT INTO erp_sales_order_line(company_id,order_id,line_no,product_id,product_code_snapshot,product_name_snapshot,category_name_snapshot,product_model_snapshot,product_specification_snapshot,quantity,unit_price,amount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", actor.companyId(), id, lineNo++, line.productId(), product.get("product_code"), product.get("product_name"), product.get("category_name"), product.get("model"), product.get("specification"), line.quantity(), price, amount);
         }
-        db.update("UPDATE erp_sales_order SET customer_name=?,contact_name=?,phone=?,shipping_address=?,expected_delivery_date=?,remark=?,total_amount=?,status='PENDING_APPROVAL',updated_by=?,version=version+1 WHERE id=? AND company_id=?", customer, blank(body.contactName()), phone, shippingAddress, body.expectedDeliveryDate(), blank(body.remark()), total, actor.id(), id, actor.companyId());
-        db.update("UPDATE erp_sales_order_approval SET approver_user_id=?,decision='PENDING',opinion=NULL,decided_at=NULL,created_at=NOW() WHERE company_id=? AND order_id=?", existing.get("approverUserId"), actor.companyId(), id);
+        var candidates = departmentApprovers(actor);
+        long approver = ((Number)candidates.getFirst().get("id")).longValue();
+        db.update("UPDATE erp_sales_order SET approver_user_id=?,customer_name=?,contact_name=?,phone=?,shipping_address=?,expected_delivery_date=?,remark=?,total_amount=?,status='PENDING_APPROVAL',updated_by=?,version=version+1 WHERE id=? AND company_id=?", approver, customer, blank(body.contactName()), phone, shippingAddress, body.expectedDeliveryDate(), blank(body.remark()), total, actor.id(), id, actor.companyId());
+        db.update("UPDATE erp_sales_order_approval SET approver_user_id=?,decision='PENDING',opinion=NULL,decided_at=NULL,created_at=NOW() WHERE company_id=? AND order_id=?", approver, actor.companyId(), id);
+        OrganizationApprovers.snapshot(db,actor.companyId(),"ERP",id,actor.id(),candidates,"erp:sales-order:approve");
+        notifyOrder(actor.companyId(),id,false);
         return db.queryForMap("SELECT id,application_no applicationNo,status,total_amount totalAmount,approver_user_id approverUserId FROM erp_sales_order WHERE id=?", id);
     }
 
@@ -206,20 +230,21 @@ public class ErpService {
         if (order.get("creatorUserId") instanceof Number creator && creator.longValue() == actor.id()) {
             throw new ManagementException(HttpStatus.FORBIDDEN, "申请人不能审批自己的订单");
         }
-        if (!"PENDING_APPROVAL".equals(order.get("status")) || ((Number) order.get("approverUserId")).longValue() != actor.id()) throw new ManagementException(HttpStatus.FORBIDDEN, "订单不在你的待审核列表中");
-        db.update("UPDATE erp_sales_order SET status=?,approval_comment=?,approved_at=IF(?,NOW(),NULL),updated_by=?,version=version+1 WHERE id=?", approve ? "OPEN" : "REJECTED", blank(opinion), approve, actor.id(), id);
-        db.update("UPDATE erp_sales_order_approval SET decision=?,opinion=?,decided_at=NOW() WHERE company_id=? AND order_id=? AND approver_user_id=? AND decision='PENDING'", approve ? "APPROVED" : "REJECTED", blank(opinion), actor.companyId(), id, actor.id());
+        if (!"PENDING_APPROVAL".equals(order.get("status")) || !OrganizationApprovers.accepts(db,actor.companyId(),"ERP",id,actor.id(),((Number)order.get("approverUserId")).longValue()==actor.id())) throw new ManagementException(HttpStatus.FORBIDDEN, "订单不在你的待审核列表中");
+        db.update("UPDATE erp_sales_order SET approver_user_id=?,status=?,approval_comment=?,approved_at=IF(?,NOW(),NULL),updated_by=?,version=version+1 WHERE id=?",actor.id(), approve ? "OPEN" : "REJECTED", blank(opinion), approve, actor.id(), id);
+        db.update("UPDATE erp_sales_order_approval SET approver_user_id=?,decision=?,opinion=?,decided_at=NOW() WHERE company_id=? AND order_id=? AND decision='PENDING'",actor.id(), approve ? "APPROVED" : "REJECTED", blank(opinion), actor.companyId(), id);
         if (approve) {
             String orderNo = "SO-" + String.format("%08d", id);
             db.update("UPDATE erp_sales_order SET order_no=? WHERE id=? AND company_id=?", orderNo, id, actor.companyId());
         }
+        notifyOrder(actor.companyId(),id,true);
         return db.queryForMap("SELECT id,application_no applicationNo,order_no orderNo,status,approval_comment approvalComment FROM erp_sales_order WHERE id=?", id);
     }
 
-    private long departmentApprover(ManagementUser actor) {
-        var manager = OrganizationApprovers.nearest(db, actor.companyId(), actor.id(), "erp:sales-order:approve");
-        if (manager == null) throw bad("本部门及上级组织未找到有效且有订单审批权限的负责人，请联系管理员配置");
-        return ((Number)manager.get("id")).longValue();
+    private List<Map<String,Object>> departmentApprovers(ManagementUser actor) {
+        var manager = OrganizationApprovers.nearestAll(db, actor.companyId(), actor.id(), "erp:sales-order:approve");
+        if (manager.isEmpty()) throw bad("本部门及上级组织未找到有效且有订单审批权限的负责人，请联系管理员配置");
+        return manager;
     }
 
     private void appendLike(StringBuilder sql, List<Object> params, String column, String value) {
