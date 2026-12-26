@@ -112,6 +112,7 @@ public class AttendanceLeaveService {
                     """, id, attachment.fileName(), attachment.contentType(), attachment.bytes());
         }
         OrganizationApprovers.snapshot(db,actor.companyId(),"LEAVE",id,actor.id(),route.managers(),null);
+        ApprovalCopies.save(db, actor, "LEAVE", id, 0, input.ccUserIds());
         events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, status, ApprovalReminder.Trigger.AUTOMATIC));
         return id;
     }
@@ -141,6 +142,7 @@ public class AttendanceLeaveService {
 
     public Map<String, Object> detail(ManagementUser actor, long id) {
         Map<String, Object> request = readable(actor, id);
+        request.put("ccUserIds", ApprovalCopies.selected(db, actor.companyId(), "LEAVE", id));
         request.put("days", days(id));
         db.query("""
                 SELECT file_name, content_type FROM oa_attendance_leave_attachment WHERE request_id=?
@@ -220,6 +222,7 @@ public class AttendanceLeaveService {
             events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, nextStatus, ApprovalReminder.Trigger.AUTOMATIC));
         }
         if (!"PENDING_FINAL".equals(nextStatus)) events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.LEAVE, id, nextStatus, ApprovalReminder.Trigger.RESULT, 0));
+        if ("APPROVED".equals(nextStatus)) ApprovalCopies.approved(db, actor.companyId(), "LEAVE", id);
         if (!decision.approve()) releaseDays(id);
         if ("APPROVED".equals(nextStatus)) recalculateApprovedDays(actor.companyId(), applicant, end, approvedDays);
     }
@@ -327,6 +330,12 @@ public class AttendanceLeaveService {
         return days;
     }
 
+    Map<String,Object> copiedLeave(long company, long id) {
+        var row = db.queryForMap(REQUEST_COLUMNS + " WHERE company_id=? AND id=? AND status='APPROVED'",company,id);
+        row.put("days",days(id));
+        return row;
+    }
+
     private List<Day> days(long id) {
         return db.query("""
                 SELECT leave_date,day_type FROM oa_attendance_leave_day WHERE request_id=? ORDER BY leave_date
@@ -395,7 +404,12 @@ public class AttendanceLeaveService {
         return new ManagementException(HttpStatus.NOT_FOUND, "请假申请或附件不存在");
     }
 
-    public record Input(String leaveType, LocalDate startDate, LocalDate endDate, String reason) {}
+    public record Input(String leaveType, LocalDate startDate, LocalDate endDate, String reason, List<Long> ccUserIds) {
+        public Input(String leaveType, LocalDate startDate, LocalDate endDate, String reason) {
+            this(leaveType, startDate, endDate, reason, null);
+        }
+    }
+
     public record Decision(boolean approve, String comment) {}
     public record Preview(List<Day> days, List<LocalDate> conflictDates, String managerName, String finalReviewerName) {}
     public record Day(LocalDate date, AttendanceCalendar.DayType dayType) {

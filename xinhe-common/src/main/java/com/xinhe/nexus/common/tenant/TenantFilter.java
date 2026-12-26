@@ -30,6 +30,7 @@ public class TenantFilter extends OncePerRequestFilter {
                 || path.startsWith("/api/system/")
                 || path.startsWith("/api/oa/")
                 || path.equals("/api/approval-center/tasks") || path.startsWith("/api/approval-center/tasks/")
+                || path.equals("/api/approval-center/cc-options")
                 || path.equals("/api/approval-center/feishu-reminders")
                 || path.startsWith("/api/approval-center/reminders/")
                 || path.startsWith("/api/approval-center/refs/")

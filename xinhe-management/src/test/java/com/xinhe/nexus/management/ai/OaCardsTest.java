@@ -252,6 +252,23 @@ class OaCardsTest {
     }
 
     @Test
+    void leavePreviewRetainsOnlyExplicitlySelectedCopies() {
+        when(leave.preview(eq(u), any(), any())).thenReturn(preview());
+        when(approvals.validateCopies(u,List.of(9L,10L))).thenReturn(List.of("同事甲","同事乙"));
+        var values=Map.<String,Object>of("leaveType","SICK","reason","就医",
+                "fromDate","2026-12-16","toDate","2026-12-16","ccUserIds","9,10");
+        var form=tools.open(u,"oa_leave",Map.of("leaveType","SICK"));
+        var preview=act(form,"settings",Map.of("settings",values));
+        assertTrue(preview.blocks().toString().contains("同事甲、同事乙"));
+        var edited=act(preview,"editCopies",Map.of());
+        var cleared=new LinkedHashMap<>(values);
+        cleared.remove("ccUserIds");
+        var next=act(edited,"settings",Map.of("settings",cleared));
+        act(next,"confirm",Map.of());
+        verify(leave).create(eq(u),argThat(request->request.ccUserIds().isEmpty()),isNull());
+    }
+
+    @Test
     void approvalLockedToIdentityNodeAndDocumentVersion() {
         var pending = pending();
         var detail = act(pending, "inspect:1", Map.of());

@@ -146,6 +146,140 @@ class ApprovalChainMySqlTest {
         });
     }
 
+    @Test
+    void retryEligibilityChecksButNeverResendAnUnconfirmedDelivery() {
+        tx.executeWithoutResult(txStatus -> {
+            txStatus.setRollbackOnly();
+            seed();
+            db.update("UPDATE sys_company SET approval_feishu_reminders=1 WHERE id=12000");
+            long id = claim(EMPLOYEE);
+            ApprovalCopies.save(db, EMPLOYEE, "EXPENSE", id, 1, List.of(12001L, 12002L));
+            ApprovalCopies.approved(db, 12000, "EXPENSE", id);
+            var sender = mock(FeishuApprovalSender.class);
+            var worker = org.mockito.Mockito.spy(new ApprovalCopyService(db, sender, "test"));
+            var failure = new org.springframework.dao.TransientDataAccessResourceException("test failure");
+            org.mockito.Mockito.doThrow(failure).when(worker).checkRecipient(12000, EMPLOYEE.id(), 12001);
+            org.mockito.Mockito.doThrow(failure).doCallRealMethod().when(worker)
+                    .checkRecipient(12000, EMPLOYEE.id(), 12002);
+            String query = """
+                    SELECT CONCAT(status,':',attempts) FROM approval_cc_recipient
+                    WHERE company_id=12000 AND document_id=? ORDER BY recipient
+                    """;
+            worker.dispatch();
+            worker.dispatch();
+            assertEquals(List.of("READY:1","READY:1"), db.queryForList(query,String.class,id));
+            org.mockito.Mockito.verifyNoInteractions(sender);
+            for (int i = 0; i < 3; i++) {
+                db.update("UPDATE approval_cc_recipient SET next_attempt=NOW(3) WHERE company_id=12000 AND document_id=?",id);
+                worker.dispatch();
+            }
+            assertEquals(List.of("FAILED:3","UNKNOWN:2"),db.queryForList(query,String.class,id));
+            assertEquals(1, org.mockito.Mockito.mockingDetails(sender).getInvocations().size());
+        });
+    }
+
+    @Test
+    void multipleCopiesAreDistinctAndCompanySwitchIsRespected() {
+        tx.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            seed();
+            var worker=new ApprovalCopyService(db,new FeishuApprovalSender(db,mock(FeishuBotClient.class),
+                    java.net.URI.create("https://example.test/callback"),"copy-test","test",false),"copy-test");
+            db.update("""
+                    INSERT INTO sys_feishu_identity(tenant_key,feishu_user_id,feishu_name,user_id,identity_group)
+                    VALUES('copy-test','cc1','甲',12001,12001),('copy-test','cc2','乙',12002,12002)
+                    """);
+            for(boolean enabled:List.of(false,true)) {
+                db.update("UPDATE sys_company SET approval_feishu_reminders=? WHERE id=12000",enabled);
+                long id=claim(EMPLOYEE);
+                ApprovalCopies.save(db,EMPLOYEE,"EXPENSE",id,1,List.of(12001L,12002L,12002L));
+                expense.submit(EMPLOYEE,id,version(EMPLOYEE,id));
+                expense.review(HEAD,id,"APPROVE","同意",version(EMPLOYEE,id));
+                expense.review(FINANCE,id,"APPROVE","同意",version(EMPLOYEE,id));
+                worker.dispatch();
+                worker.dispatch();
+                assertEquals(enabled?2:0,db.queryForObject("""
+                        SELECT COUNT(DISTINCT ref) FROM approval_cc_recipient WHERE company_id=12000
+                        AND kind='EXPENSE' AND document_id=? AND status='MOCK'
+                        """,Integer.class,id));
+                assertEquals(enabled?2:0,db.queryForObject("""
+                        SELECT COUNT(*) FROM approval_reminder_delivery WHERE company_id=12000
+                        AND kind='EXPENSE' AND document_id=? AND trigger_type='CC'
+                        """,Integer.class,id));
+            }
+        });
+    }
+
+    @Test
+    void copiesRequireFinalApprovalAndOnlyTheNamedRecipientMayRead() {
+        tx.executeWithoutResult(txStatus -> {
+            txStatus.setRollbackOnly();
+            seed();
+            db.update("UPDATE sys_company SET approval_feishu_reminders=1 WHERE id=12000");
+            db.update("""
+                    INSERT INTO sys_feishu_identity(tenant_key,feishu_user_id,feishu_name,user_id,identity_group)
+                    VALUES('copy-test','cc1','甲',12001,12001),('copy-test','cc2','乙',12002,12002)
+                    """);
+            var bot=mock(FeishuBotClient.class);
+            var sender=new FeishuApprovalSender(db,bot,java.net.URI.create("https://example.test/callback"),
+                    "copy-test","test",true);
+            var worker=new ApprovalCopyService(db,sender,"copy-test");
+            var users=new com.xinhe.nexus.management.auth.UserAccountRepository(db,"XINHE");
+            var refs=new ApprovalReferences(db,users,null,null);
+            var reminders=new ApprovalReminderService(db,users,null,e->{},sender,refs);
+            var kind=ApprovalCenterService.Kind.EXPENSE;
+            assertEquals(2,worker.options(EMPLOYEE,"",List.of(12001L,12002L,12003L,12004L),1).size());
+            assertEquals(1,worker.options(EMPLOYEE,"部门",null,1).size());
+            assertThrows(ManagementException.class,()->ApprovalCopies.validate(db,EMPLOYEE,List.of(12003L)));
+            assertThrows(ManagementException.class,()->ApprovalCopies.validate(db,EMPLOYEE,List.of(12004L)));
+            assertThrows(ManagementException.class,()->ApprovalCopies.validate(db,EMPLOYEE,List.of(9999999L)));
+            long id=claim(EMPLOYEE);
+            var item=new ExpenseService.ItemRequest(null,"OTHER",LocalDate.now(),"测试地点",BigDecimal.TEN,"测试");
+            expense.save(EMPLOYEE,id,new ExpenseService.SaveRequest(List.of(item),List.of(12001L,12002L,12002L)));
+            expense.submit(EMPLOYEE,id,version(EMPLOYEE,id));
+            expense.review(HEAD,id,"APPROVE","初审",version(EMPLOYEE,id));
+            worker.dispatch();
+            org.mockito.Mockito.verifyNoInteractions(bot);
+            expense.review(FINANCE,id,"REJECT","终审退回",version(EMPLOYEE,id));
+            assertEquals(List.of(),reminders.history(EMPLOYEE,12000L,kind,id).get("copies"));
+            worker.dispatch();
+            org.mockito.Mockito.verifyNoInteractions(bot);
+            expense.save(EMPLOYEE,id,new ExpenseService.SaveRequest(List.of(item),List.of(12001L)));
+            expense.submit(EMPLOYEE,id,version(EMPLOYEE,id));
+            expense.review(HEAD,id,"APPROVE","初审",version(EMPLOYEE,id));
+            expense.review(FINANCE,id,"APPROVE","终审",version(EMPLOYEE,id));
+            var queued = (List<?>) reminders.history(EMPLOYEE,12000L,kind,id).get("copies");
+            assertEquals(1,queued.size());
+            assertEquals("READY",((Map<?,?>)queued.getFirst()).get("status"));
+            worker.dispatch();
+            worker.dispatch();
+            var ref=db.queryForObject("SELECT ref FROM approval_cc_recipient WHERE document_id=? AND status='SENT'",String.class,id);
+            assertNotNull(ref);
+            org.mockito.Mockito.verify(bot).send(org.mockito.Mockito.eq(ref),org.mockito.Mockito.eq("user_id"),
+                    org.mockito.Mockito.eq(List.of("cc1")),org.mockito.Mockito.argThat(card->
+                    card.toString().contains("查看详情") && card.toString().contains("https://example.test/a/"+ref)),
+                    org.mockito.Mockito.anyString());
+            org.mockito.Mockito.verifyNoMoreInteractions(bot);
+            var sent = (List<?>) reminders.history(EMPLOYEE,12000L,kind,id).get("copies");
+            assertEquals(1,sent.size());
+            var delivery = (Map<?,?>)sent.getFirst();
+            assertEquals("SENT",delivery.get("status"));
+            assertNotNull(delivery.get("time"));
+            assertFalse(delivery.containsKey("ref"));
+            var reader=users.toManagementUser(users.findById(12001L),12000L);
+            var view=refs.detail(reader,ref);
+            assertEquals(true,view.get("resultOnly"));
+            assertEquals(true,view.get("ccOnly"));
+            assertTrue(view.get("data").toString().contains("测试地点"));
+            assertThrows(ManagementException.class,()->refs.detail(HEAD,ref));
+            assertThrows(ManagementException.class,()->refs.detail(EMPLOYEE,ref));
+            assertThrows(ManagementException.class,()->refs.decide(reader,ref,null));
+            assertThrows(ManagementException.class,()->refs.receipt(reader,ref,1));
+            db.update("UPDATE sys_user_company SET status='DISABLED' WHERE user_id=12001");
+            assertThrows(ManagementException.class,()->refs.detail(reader,ref));
+        });
+    }
+
     private long claim(ManagementUser user) {
         var created=expense.create(user);
         long id=((Number)created.get("id")).longValue();

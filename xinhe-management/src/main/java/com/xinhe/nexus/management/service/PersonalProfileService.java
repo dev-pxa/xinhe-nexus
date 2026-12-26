@@ -89,6 +89,7 @@ public class PersonalProfileService {
                     actor.companyId(), current.get("id"), current.get("userId"), actor.id(), approver,
                     json(current), json(normalized));
             log(actor, "SUBMIT", ((Number) current.get("id")).longValue(), current, normalized);
+            ApprovalCopies.save(db, actor, "PROFILE", id, 0, ApprovalCopies.ids(input.get("ccUserIds")));
             events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.PROFILE, id, "PENDING", ApprovalReminder.Trigger.AUTOMATIC));
             return Map.of("id", id, "status", "PENDING", "approverUserId", approver);
         } catch (Exception ex) {
@@ -98,7 +99,8 @@ public class PersonalProfileService {
     }
 
     public List<Map<String, Object>> mine(ManagementUser actor) {
-        return db.queryForList("SELECT r.id,r.status,r.before_data beforeData,r.after_data afterData,r.review_comment reviewComment,r.created_at createdAt,r.reviewed_at reviewedAt,u.display_name approverName FROM hr_employee_profile_change_request r LEFT JOIN sys_user u ON u.id=r.approver_user_id WHERE r.company_id=? AND r.applicant_user_id=? ORDER BY r.created_at DESC", actor.companyId(), actor.id());
+        return ApprovalCopies.withRecipients(db,actor,"PROFILE",
+                db.queryForList("SELECT r.id,r.status,r.before_data beforeData,r.after_data afterData,r.review_comment reviewComment,r.created_at createdAt,r.reviewed_at reviewedAt,u.display_name approverName FROM hr_employee_profile_change_request r LEFT JOIN sys_user u ON u.id=r.approver_user_id WHERE r.company_id=? AND r.applicant_user_id=? ORDER BY r.created_at DESC", actor.companyId(), actor.id()));
     }
 
     public List<Map<String, Object>> pending(ManagementUser actor) {
@@ -119,6 +121,7 @@ public class PersonalProfileService {
             applyProfile(((Number) request.get("profile_id")).longValue(), ((Number) request.get("user_id")).longValue(), changes, actor.id());
         }
         db.update("UPDATE hr_employee_profile_change_request SET status=?,review_comment=?,reviewed_by=?,reviewed_at=NOW(),updated_at=NOW() WHERE company_id=? AND id=? AND status='PENDING'", approve ? "APPROVED" : "REJECTED", trim(comment), actor.id(), actor.companyId(), id);
+        if (approve) ApprovalCopies.approved(db, actor.companyId(), "PROFILE", id);
         events.publishEvent(new ApprovalReminder(actor.companyId(), Kind.PROFILE, id, approve ? "APPROVED" : "REJECTED", ApprovalReminder.Trigger.RESULT, 0));
         return Map.of("id", id, "status", approve ? "APPROVED" : "REJECTED");
     }
@@ -161,6 +164,31 @@ public class PersonalProfileService {
             db.update("UPDATE sys_user SET auth_version=auth_version+IF(phone <=> ?,0,1),display_name=?,phone=?,email=?,version=version+1,updated_by=?,updated_at=NOW() WHERE id=? AND deleted_at IS NULL", finalPhone, finalName, finalPhone, finalEmail, operatorId, userId);
             db.update("UPDATE hr_employee_profile SET candidate_name=?,phone=?,email=?,updated_at=NOW() WHERE user_id=? AND deleted_at IS NULL", finalName, finalPhone, finalEmail, userId);
         }
+    }
+
+    // Return only fields included in this change, never the full private employee file.
+    Map<String,Object> copiedChange(long company, long id) {
+        var row = db.queryForMap("""
+                SELECT before_data,after_data,review_comment FROM hr_employee_profile_change_request
+                WHERE company_id=? AND id=? AND status='APPROVED'
+                """,company,id);
+        var before = new LinkedHashMap<>(readJson((String)row.get("before_data")));
+        var after = new LinkedHashMap<>(readJson((String)row.get("after_data")));
+        after.keySet().retainAll(APPROVAL_FIELDS);
+        before.keySet().retainAll(after.keySet());
+        for (var fields : List.of(before, after)) {
+            for (String key : List.of("idNumber", "emergencyContactPhone")) {
+                if (fields.containsKey(key)) {
+                    Object value = fields.get(key);
+                    fields.put(key, value instanceof String text ? profileDataCrypto.mask(text) : null);
+                }
+            }
+        }
+        var result = new LinkedHashMap<String,Object>();
+        result.put("beforeData",before);
+        result.put("afterData",after);
+        result.put("reviewComment",row.get("review_comment"));
+        return result;
     }
 
     private Map<String, Object> normalizeApprovalFields(Map<String, Object> input) {

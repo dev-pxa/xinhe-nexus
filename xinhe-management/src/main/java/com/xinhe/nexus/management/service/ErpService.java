@@ -157,6 +157,7 @@ public class ErpService {
         List<Map<String, Object>> matches = db.queryForList("SELECT o.id,o.application_no applicationNo,o.order_no orderNo,o.customer_name customerName,o.contact_name contactName,o.phone,o.shipping_address shippingAddress,o.expected_delivery_date expectedDeliveryDate,o.status,o.total_amount totalAmount,o.remark,o.approval_comment approvalComment,o.created_at createdAt,o.approved_at approvedAt,o.version,o.created_by creatorUserId,o.approver_user_id approverUserId,u.display_name creatorName FROM erp_sales_order o JOIN sys_user u ON u.id=o.created_by WHERE o.id=? AND o.company_id=? AND (o.created_by=? OR (o.status='PENDING_APPROVAL' AND "+pendingScope(actor)+") OR (o.status<>'PENDING_APPROVAL' AND o.approver_user_id=?))", id, actor.companyId(), actor.id(), actor.id());
         if (matches.isEmpty()) throw new ManagementException(HttpStatus.NOT_FOUND, "订单不存在或无权查看");
         Map<String, Object> order = matches.get(0);
+        order.put("ccUserIds", ApprovalCopies.selected(db, actor.companyId(), "ERP", id));
         order.put("lines", db.queryForList("SELECT line_no lineNo,product_id productId,product_code_snapshot productCode,product_name_snapshot productName,category_name_snapshot categoryName,product_model_snapshot model,product_specification_snapshot specification,quantity,unit_price unitPrice,amount FROM erp_sales_order_line WHERE order_id=? AND company_id=? ORDER BY line_no", id, actor.companyId()));
         return order;
     }
@@ -189,6 +190,7 @@ public class ErpService {
         db.update("UPDATE erp_sales_order SET total_amount=? WHERE id=?", total, id);
         db.update("INSERT INTO erp_sales_order_approval(company_id,order_id,approver_user_id) VALUES(?,?,?)", actor.companyId(), id, approver);
         OrganizationApprovers.snapshot(db,actor.companyId(),"ERP",id,actor.id(),candidates,"erp:sales-order:approve");
+        ApprovalCopies.save(db, actor, "ERP", id, 0, body.ccUserIds());
         notifyOrder(actor.companyId(),id,false);
         return db.queryForMap("SELECT id,application_no applicationNo,status,total_amount totalAmount,approver_user_id approverUserId FROM erp_sales_order WHERE id=?", id);
     }
@@ -197,7 +199,7 @@ public class ErpService {
     @Transactional
     public Map<String, Object> resubmitOrder(ManagementUser actor, long id, OrderInput body) {
         require(actor, "erp:sales-order:create");
-        Map<String, Object> existing = db.queryForMap("SELECT status,approver_user_id approverUserId FROM erp_sales_order WHERE id=? AND company_id=? AND created_by=? FOR UPDATE", id, actor.companyId(), actor.id());
+        Map<String, Object> existing = db.queryForMap("SELECT status,version,approver_user_id approverUserId FROM erp_sales_order WHERE id=? AND company_id=? AND created_by=? FOR UPDATE", id, actor.companyId(), actor.id());
         if (!"REJECTED".equals(existing.get("status"))) throw bad("只有被驳回的订单申请可以修改并重新提交");
         String customer = required(body.customerName(), "客户名称");
         String phone = required(body.phone(), "联系电话");
@@ -219,6 +221,7 @@ public class ErpService {
         db.update("UPDATE erp_sales_order SET approver_user_id=?,customer_name=?,contact_name=?,phone=?,shipping_address=?,expected_delivery_date=?,remark=?,total_amount=?,status='PENDING_APPROVAL',updated_by=?,version=version+1 WHERE id=? AND company_id=?", approver, customer, blank(body.contactName()), phone, shippingAddress, body.expectedDeliveryDate(), blank(body.remark()), total, actor.id(), id, actor.companyId());
         db.update("UPDATE erp_sales_order_approval SET approver_user_id=?,decision='PENDING',opinion=NULL,decided_at=NULL,created_at=NOW() WHERE company_id=? AND order_id=?", approver, actor.companyId(), id);
         OrganizationApprovers.snapshot(db,actor.companyId(),"ERP",id,actor.id(),candidates,"erp:sales-order:approve");
+        ApprovalCopies.save(db, actor, "ERP", id, ((Number) existing.get("version")).intValue()+1, body.ccUserIds());
         notifyOrder(actor.companyId(),id,false);
         return db.queryForMap("SELECT id,application_no applicationNo,status,total_amount totalAmount,approver_user_id approverUserId FROM erp_sales_order WHERE id=?", id);
     }
@@ -237,6 +240,7 @@ public class ErpService {
             String orderNo = "SO-" + String.format("%08d", id);
             db.update("UPDATE erp_sales_order SET order_no=? WHERE id=? AND company_id=?", orderNo, id, actor.companyId());
         }
+        if (approve) ApprovalCopies.approved(db, actor.companyId(), "ERP", id);
         notifyOrder(actor.companyId(),id,true);
         return db.queryForMap("SELECT id,application_no applicationNo,order_no orderNo,status,approval_comment approvalComment FROM erp_sales_order WHERE id=?", id);
     }
@@ -296,6 +300,11 @@ public class ErpService {
 
     public record ProductInput(String productName, Long categoryId, String model, String specification, BigDecimal unitPrice, String remark, Integer version) {}
     public record ProductCategoryInput(String categoryName, Long parentId) {}
-    public record OrderInput(String customerName, String contactName, String phone, String shippingAddress, java.time.LocalDate expectedDeliveryDate, String remark, List<OrderLineInput> lines) {}
+    public record OrderInput(String customerName, String contactName, String phone, String shippingAddress, java.time.LocalDate expectedDeliveryDate, String remark, List<OrderLineInput> lines, List<Long> ccUserIds) {
+        public OrderInput(String customerName, String contactName, String phone, String shippingAddress, java.time.LocalDate expectedDeliveryDate, String remark, List<OrderLineInput> lines) {
+            this(customerName, contactName, phone, shippingAddress, expectedDeliveryDate, remark, lines, null);
+        }
+    }
+
     public record OrderLineInput(long productId, BigDecimal quantity, BigDecimal unitPrice) {}
 }

@@ -243,7 +243,16 @@ public class ApprovalCenterService {
                     """,Map.of("company",company,"kind",type.name(),"id",id),String.class);
             if (!names.isEmpty()) data.put("candidateNames",String.join("、",names)+(names.size()>1?"（任一人审批）":""));
         }
+        data.put("ccNames",ApprovalCopies.names(db.getJdbcTemplate(),company,type.name(),id));
         return Map.of("companyName", task.actor().companyName(), "task", task.row(), "data", data);
+    }
+
+    Map<String,Object> copiedChange(long company, long id) {
+        return profile.copiedChange(company,id);
+    }
+
+    public List<String> validateCopies(ManagementUser actor, List<Long> ids) {
+        return ApprovalCopies.validate(db.getJdbcTemplate(),actor,ids);
     }
 
     Map<String,Object> documentData(ManagementUser actor, Kind type, long id) {

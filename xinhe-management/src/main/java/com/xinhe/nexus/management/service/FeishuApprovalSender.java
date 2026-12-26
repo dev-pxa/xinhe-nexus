@@ -36,6 +36,26 @@ class FeishuApprovalSender {
     }
 
     void send(ApprovalReminder e, ApprovalReferences.Node node, String ref, List<Long> accounts) {
+        dispatch(new Delivery(e.company(), e.kind().name(), e.id(), e.revision(), e.node(),
+                e.trigger().name(), e.attempt()), ref, accounts, () -> card(e,node,origin.resolve("/a/"+ref).toString()));
+    }
+
+    record Delivery(long company, String kind, long id, int revision, String node, String trigger, String attempt) {}
+
+    void copy(Delivery event, long recipient, String ref, String title, String applicant, String company,
+              String approvedAt) {
+        dispatch(event, ref, List.of(recipient), () -> Map.of(
+            "schema", "2.0",
+            "header", Map.of("template","green","title",Map.of("tag","plain_text","content","【抄送】"+title+"已通过")),
+            "body", Map.of("elements", List.of(
+                Map.of("tag","div","text",Map.of("tag","plain_text","content",
+                    applicant+"的"+title+"已通过终审，无需您处理。\n所属公司　"+company+"\n通过时间　"+approvedAt)),
+                Map.of("tag","button","type","primary","text",Map.of("tag","plain_text","content","查看详情"),
+                    "behaviors", List.of(Map.of("type","open_url","default_url",origin.resolve("/a/"+ref).toString())))))));
+    }
+
+    private void dispatch(Delivery e, String ref, List<Long> accounts,
+                          java.util.function.Supplier<Map<String,Object>> buildCard) {
         String attempt = e.attempt() == null ? UUID.randomUUID().toString() : e.attempt();
         try {
             db.batchUpdate(
@@ -48,12 +68,12 @@ SELECT ?,?,?,?,?,?,?,id,display_name,'SENDING' FROM sys_user WHERE id=?
                     200,
                     (ps, account) -> {
                         ps.setLong(1, e.company());
-                        ps.setString(2, e.kind().name());
+                        ps.setString(2, e.kind());
                         ps.setLong(3, e.id());
                         ps.setInt(4, e.revision());
                         ps.setString(5, e.node());
                         ps.setString(6, attempt);
-                        ps.setString(7, e.trigger().name());
+                        ps.setString(7, e.trigger());
                         ps.setLong(8, account);
                     });
         } catch (RuntimeException failure) {
@@ -103,7 +123,7 @@ WHERE target.id=? AND bound.deleted_at IS NULL AND bound.status='ENABLED'
         if (groups.isEmpty()) return;
         Map<String, Object> card;
         try {
-            card = card(e, node, origin.resolve("/a/" + ref).toString());
+            card = buildCard.get();
         } catch (RuntimeException failure) {
             log.warn("feishu_approval_card_failed attempt={}", attempt, failure);
             for (var group : groups.values())
@@ -115,7 +135,7 @@ WHERE target.id=? AND bound.deleted_at IS NULL AND bound.status='ENABLED'
             for (int i = 0; i < ids.size(); i += 200) {
                 var chunk = ids.subList(i, Math.min(i + 200, ids.size()));
                 String uuid =
-                        e.trigger() == ApprovalReminder.Trigger.NUDGE
+                        "NUDGE".equals(e.trigger())
                                 ? UUID.randomUUID().toString()
                                 : UUID.nameUUIDFromBytes(
                                                 (ref + ":" + chunk.getFirst())

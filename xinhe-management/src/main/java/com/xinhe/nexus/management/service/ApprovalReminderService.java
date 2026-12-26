@@ -95,16 +95,15 @@ public class ApprovalReminderService {
         Long target = company == null ? user.companyId() : company;
         if (target == null) throw new ManagementException(HttpStatus.NOT_FOUND, "无权查看提醒记录");
         var node = refs.current(target, kind, id, false);
-        boolean own = node != null && target.equals(user.companyId()) && node.owner() == user.id();
-        if (node == null
-                || (!own
-                        && accounts.approvalAccounts(user).stream()
-                                .filter(a -> target.equals(a.companyId()))
-                                .noneMatch(
-                                        a ->
-                                                a.id() == node.owner()
-                                                        || approvals.hasPendingTask(a, kind, id))))
-            throw new ManagementException(HttpStatus.NOT_FOUND, "无权查看提醒记录");
+        if (node == null) throw new ManagementException(HttpStatus.NOT_FOUND, "无权查看提醒记录");
+        boolean own = target.equals(user.companyId()) && node.owner() == user.id();
+        if (!own) {
+            var actors = accounts.approvalAccounts(user).stream()
+                    .filter(a -> target.equals(a.companyId())).toList();
+            own = actors.stream().anyMatch(a -> a.id() == node.owner());
+            if (!own && actors.stream().noneMatch(a -> approvals.hasPendingTask(a, kind, id)))
+                throw new ManagementException(HttpStatus.NOT_FOUND, "无权查看提醒记录");
+        }
         var rows =
                 db.queryForList(
                         """
@@ -117,7 +116,23 @@ WHERE company_id=? AND kind=? AND document_id=?
 ORDER BY started_at DESC, id DESC
 """,
                         target, kind.name(), id);
-        return Map.of("enabled", enabled(target), "revision", node.revision(), "records", rows);
+        // The outbox exists at approval time, even before the first delivery attempt.
+        List<Map<String, Object>> copies = List.of();
+        if (own && (kind == Kind.ERP ? "OPEN" : "APPROVED").equals(node.status())) {
+            int revision = node.revision() - (kind == Kind.SALES || kind == Kind.ERP ? 1 : 0);
+            copies = db.queryForList("""
+                    SELECT u.display_name AS name, r.status, r.attempts,
+                           (SELECT DATE_FORMAT(MAX(d.updated_at),'%Y-%m-%d %H:%i:%s')
+                            FROM approval_reminder_delivery d
+                            WHERE d.company_id=r.company_id AND d.kind=r.kind AND d.document_id=r.document_id
+                              AND d.revision=r.revision AND d.recipient=r.recipient AND d.trigger_type='CC') AS time
+                    FROM approval_cc_recipient r JOIN sys_user u ON u.id=r.recipient
+                    WHERE r.company_id=? AND r.kind=? AND r.document_id=? AND r.revision=?
+                      AND r.applicant=? AND r.active=1 AND r.approved_at IS NOT NULL
+                    ORDER BY r.recipient
+                    """, target, kind.name(), id, revision, node.owner());
+        }
+        return Map.of("enabled", enabled(target), "revision", node.revision(), "records", rows, "copies", copies);
     }
 
     @Async

@@ -124,6 +124,7 @@ public class ExpenseService {
             approvalNodes.addAll(preview);
         }
         claim.put("approvalNodes", approvalNodes);
+        claim.put("ccUserIds", ApprovalCopies.selected(jdbcTemplate, user.companyId(), "EXPENSE", claimId));
         claim.put("canReview", canReview(user, claim));
         claim.put("canWithdraw", canWithdraw(user, claim));
         return claim;
@@ -184,6 +185,8 @@ public class ExpenseService {
                         "WHERE id = ? AND applicant_user_id = ? AND status IN ('DRAFT', 'REJECTED')",
                 total, claimId, user.id());
         if (updated != 1) throw new IllegalArgumentException("当前状态不允许编辑");
+        if (request.ccUserIds() != null)
+            ApprovalCopies.save(jdbcTemplate, user, "EXPENSE", claimId, ((Number) claim.get("approvalRound")).intValue() + 1, request.ccUserIds());
         return detail(user, claimId);
     }
 
@@ -235,6 +238,7 @@ public class ExpenseService {
                 """, status, activeNode.get("reviewerUserId"), firstNode.get("applicantOrgId"),
                 nextRound, claimId, version);
         if (updated != 1) throw conflict();
+        ApprovalCopies.save(jdbcTemplate, user, "EXPENSE", claimId, nextRound, null);
         events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, status, ApprovalReminder.Trigger.AUTOMATIC, nextRound));
     }
 
@@ -343,6 +347,7 @@ public class ExpenseService {
                     """, claimId, version, status);
             if (updated != 1) throw conflict();
             cancelRemainingNodes(claimId, claim.get("approval_round"), "负责人已完成最终审批");
+            ApprovalCopies.approved(jdbcTemplate, user.companyId(), "EXPENSE", claimId);
             events.publishEvent(new ApprovalReminder(user.companyId(), Kind.EXPENSE, claimId, "APPROVED", ApprovalReminder.Trigger.RESULT, ((Number) claim.get("approval_round")).intValue()));
 
         } else {
@@ -629,6 +634,11 @@ public class ExpenseService {
                 """, companyId, excludedUserId);
     }
 
-    public record SaveRequest(List<ItemRequest> items) {}
+    public record SaveRequest(List<ItemRequest> items, List<Long> ccUserIds) {
+        public SaveRequest(List<ItemRequest> items) {
+            this(items, null);
+        }
+    }
+
     public record ItemRequest(Long id, String expenseCategory, LocalDate expenseDate, String expenseLocation, BigDecimal amount, String remark) {}
 }

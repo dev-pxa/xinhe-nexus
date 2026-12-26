@@ -15,6 +15,7 @@ final class OaCards extends BatchCards {
     private final AttendanceService attendance;
     private final AttendanceLeaveService leave;
     private final OaReviews reviews;
+    private final ApprovalCenterService approvals;
     static final List<Option> LEAVES =
             List.of(
                     opt("PERSONAL", "事假"),
@@ -45,6 +46,7 @@ final class OaCards extends BatchCards {
             AttendanceLeaveService leave,
             Clock clock) {
         super(null, clock);
+        this.approvals = service;
         this.attendance = attendance;
         this.leave = leave;
         reviews = new OaReviews(service, clock);
@@ -66,6 +68,7 @@ final class OaCards extends BatchCards {
     }
 
     Reply open(ManagementUser u, String tool, Map<String, String> a) {
+        a.remove("ccUserIds"); // Only accept recipients explicitly selected in the form.
         a.put("_actor", actor(u));
         return render(u, tool, a, "open", EMPTY);
     }
@@ -184,7 +187,10 @@ final class OaCards extends BatchCards {
         boolean commit = cmd.equals("confirm");
         if (commit) check(truth(a, "ready"), "请先核对本次申请。");
         else a.remove("ready");
-        if (cmd.equals("settings")) a.putAll(forms.form("settings"));
+        if (cmd.equals("settings")) {
+            a.remove("ccUserIds");
+            a.putAll(forms.form("settings"));
+        }
         boolean isLeave = tool.equals("oa_leave");
         var options = isLeave ? LEAVES : PUNCHES;
         String kind = isLeave ? "leaveType" : "punchType";
@@ -196,7 +202,8 @@ final class OaCards extends BatchCards {
             fields.add(Field.input("toDate", "结束日期", "date"));
         } else fields.add(Field.input("punchAt", "补卡时间", "datetime"));
         fields.add(Field.input("reason", "申请原因", "textarea"));
-        if (fields.stream().anyMatch(f -> a.getOrDefault(f.key(), "").isBlank())) {
+        fields.add(new Field("ccUserIds","抄送人（选填）","text",false,List.of(),"",false));
+        if (cmd.equals("editCopies") || fields.stream().anyMatch(f -> f.required() && a.getOrDefault(f.key(), "").isBlank())) {
             check(!commit, "申请信息不完整，请重新核对。");
             return editForm(u, tool, a, fields, null);
         }
@@ -206,6 +213,11 @@ final class OaCards extends BatchCards {
                         Icon.approval,
                         u.name());
         var facts = new ArrayList<Map<String, Object>>();
+        String selection = a.getOrDefault("ccUserIds", "");
+        check(selection.isEmpty() || selection.matches("[0-9]{1,18}(,[0-9]{1,18})*"), "请重新选择抄送人。");
+        var copies = selection.isEmpty() ? List.<Long>of() :
+                Arrays.stream(selection.split(",")).map(Long::valueOf).distinct().toList();
+        if (!copies.isEmpty()) facts.add(fact("抄送人",String.join("、",approvals.validateCopies(u,copies))));
         String reason = a.get("reason").strip();
         check(reason.length() <= 1000, "申请原因请控制在 1000 字以内。");
         if (isLeave) {
@@ -246,7 +258,7 @@ final class OaCards extends BatchCards {
             facts.add(fact("审批人", route));
             if (commit)
                 leave.create(
-                        u, new AttendanceLeaveService.Input(a.get(kind), start, end, reason), null);
+                        u, new AttendanceLeaveService.Input(a.get(kind), start, end, reason, copies), null);
         } else {
             var at = time(a.get("punchAt"));
             check(!at.isAfter(LocalDateTime.now(clock)), "补卡时间不能晚于当前时间。");
@@ -259,13 +271,13 @@ final class OaCards extends BatchCards {
                 attendance.createCorrection(
                         u,
                         new AttendanceService.CorrectionInput(
-                                at.toString(), a.get(kind), null, null, null, null, null, reason));
+                                at.toString(), a.get(kind), null, null, null, null, null, reason, copies));
         }
         facts.add(fact("申请原因", reason));
         c.facts(facts);
         if (commit) return c.receipt((isLeave ? "请假" : "补卡") + "申请已提交，等待审批");
         a.put("ready", "true");
-        c.confirm();
+        c.buttons(c.next("confirm", "确认提交"), c.change("editCopies", "修改抄送人"), c.change("cancel", "取消"));
         return c.build(draft(tool, a));
     }
 

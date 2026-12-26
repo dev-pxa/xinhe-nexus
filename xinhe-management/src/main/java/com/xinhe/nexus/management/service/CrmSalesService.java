@@ -98,6 +98,8 @@ public class CrmSalesService {
         if(rows.isEmpty())throw new ManagementException(HttpStatus.NOT_FOUND,"销售订单不存在");
         Map<String,Object> result=rows.get(0);
         if(result.get("approvalComment") instanceof String approvalComment)result.put("approvalComment",sanitizeRichText(approvalComment));
+        result.put("ccNames",ApprovalCopies.names(db,u.companyId(),"SALES",id));
+        result.put("ccUserIds", ApprovalCopies.selected(db, u.companyId(), "SALES", id));
         result.put("canApprove", !(result.get("applicantUserId") instanceof Number creator && creator.longValue()==u.id()) && canManageOrder(u,id));
         result.put("lines",db.queryForList("SELECT id,line_no lineNo,product_id productId,product_code_snapshot productCode,product_name_snapshot productName,category_name_snapshot categoryName,product_model_snapshot model,product_specification_snapshot specification,quantity,unit_price unitPrice,amount FROM crm_sales_order_line WHERE company_id=? AND order_id=? ORDER BY line_no",u.companyId(),id));
         List<Map<String,Object>> logs=db.queryForList("SELECT action,from_status fromStatus,to_status toStatus,opinion,operated_at operatedAt,u.display_name operatedByName FROM crm_sales_order_log l JOIN sys_user u ON u.id=l.operated_by WHERE l.company_id=? AND l.order_id=? ORDER BY l.id",u.companyId(),id);
@@ -120,6 +122,7 @@ public class CrmSalesService {
         db.update("UPDATE crm_sales_order SET total_amount=? WHERE company_id=? AND id=?",total,u.companyId(),id);
         OrganizationApprovers.snapshot(db,u.companyId(),"SALES",id,u.id(),candidates,"crm:sales-order:approve");
         log(u,id,"SUBMIT",null,"PENDING_APPROVAL",null);
+        ApprovalCopies.save(db, u, "SALES", id, 0, input.ccUserIds());
         events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "PENDING_APPROVAL", ApprovalReminder.Trigger.AUTOMATIC));
         return Map.of("id",id,"applicationNo",applicationNo,"approvalStatus","PENDING_APPROVAL","totalAmount",total);
     }
@@ -140,6 +143,7 @@ public class CrmSalesService {
         if(changed!=1)throw new ManagementException(HttpStatus.CONFLICT,"订单已被其他人修改，请刷新后重试");
         OrganizationApprovers.snapshot(db,u.companyId(),"SALES",id,u.id(),candidates,"crm:sales-order:approve");
         log(u,id,"RESUBMIT",from,"PENDING_APPROVAL",null);
+        ApprovalCopies.save(db, u, "SALES", id, ((Number) rows.getFirst().get("version")).intValue() + 1, input.ccUserIds());
         events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "PENDING_APPROVAL", ApprovalReminder.Trigger.AUTOMATIC, ((Number) rows.get(0).get("version")).intValue() + 1));
         return order(u,id);
     }
@@ -175,6 +179,7 @@ return orderDetail(u,id);}
         db.update("INSERT INTO erp_sales_fulfillment_line(company_id,order_id,line_no,product_id,product_code_snapshot,product_name_snapshot,category_name_snapshot,product_model_snapshot,product_specification_snapshot,quantity,unit_price,amount) SELECT company_id,?,line_no,product_id,product_code_snapshot,product_name_snapshot,category_name_snapshot,product_model_snapshot,product_specification_snapshot,quantity,unit_price,amount FROM crm_sales_order_line WHERE company_id=? AND order_id=?",erpId,u.companyId(),id);
         db.update("UPDATE crm_sales_order SET approval_status='APPROVED',approval_comment=?,approved_at=NOW(),erp_order_id=?,version=version+1,updated_by=? WHERE company_id=? AND id=?",safeOpinion,erpId,u.id(),u.companyId(),id);
         log(u,id,"APPROVE_SYNC_ERP","PENDING_APPROVAL","APPROVED",safeOpinion);
+            ApprovalCopies.approved(db, u.companyId(), "SALES", id);
             events.publishEvent(new ApprovalReminder(u.companyId(), Kind.SALES, id, "APPROVED", ApprovalReminder.Trigger.RESULT, ((Number) order.get("version")).intValue()+1));
 
         return Map.of("id",id,"approvalStatus","APPROVED","erpOrderId",erpId,"orderNo",orderNo);
@@ -225,6 +230,11 @@ return orderDetail(u,id);}
     private void requireAny(ManagementUser u,String... permissions){if(u.companyId()==null)throw new ManagementException(HttpStatus.FORBIDDEN,"账号未关联公司");if(admin(u))return;for(String permission:permissions)if(u.permissions().contains(permission))return;throw new ManagementException(HttpStatus.FORBIDDEN,"当前岗位未配置CRM销售订单操作权限");}
     private String trim(String s){return s==null||s.isBlank()?null:s.trim();}
     private ManagementException bad(String message){return new ManagementException(HttpStatus.BAD_REQUEST,message);}
-    public record OrderInput(Long customerId,String phone,String shippingAddress,String remark,Integer version,List<OrderLineInput> lines){}
+    public record OrderInput(Long customerId,String phone,String shippingAddress,String remark,Integer version,List<OrderLineInput> lines, List<Long> ccUserIds) {
+        public OrderInput(Long customerId,String phone,String shippingAddress,String remark,Integer version,List<OrderLineInput> lines) {
+            this(customerId, phone, shippingAddress, remark, version, lines, null);
+        }
+    }
+
     public record OrderLineInput(long productId,Long quantity){}
 }

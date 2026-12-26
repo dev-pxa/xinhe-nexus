@@ -87,6 +87,64 @@ class ApprovalCenterMySqlTest {
     }
 
     @Test
+    void copiedDetailsAreScopedToCompanyDocumentKindRecipientAndSubmittedVersion() {
+        scenario(()->{
+            var users=new UserAccountRepository(db,"XINHE");
+            var leave=new AttendanceLeaveService(db,new AttendanceService(db,e->{}),e->{});
+            var refs=new ApprovalReferences(db,users,center,leave);
+            var applicant=users.toManagementUser(users.findById(91004L),91102L);
+            db.update("UPDATE oa_attendance_leave_request SET status='APPROVED' WHERE id=91005");
+            db.update("UPDATE oa_attendance_correction_request SET status='APPROVED' WHERE id=91005");
+            db.update("UPDATE hr_employee_profile_change_request SET status='APPROVED',before_data=?,after_data=? WHERE id=91005",
+                    "{\"gender\":\"FEMALE\",\"address\":\"unrelated-field\",\"idNumber\":\"123456789012345678\",\"emergencyContactPhone\":\"13800001111\"}",
+                    "{\"gender\":\"MALE\",\"idNumber\":\"223456789012345679\",\"emergencyContactPhone\":\"13900002222\"}");
+            db.update("UPDATE crm_sales_order SET approval_status='APPROVED',version=3 WHERE id=91005");
+            db.update("""
+                    INSERT INTO erp_sales_order(id,company_id,application_no,customer_name,phone,shipping_address,
+                         status,approver_user_id,created_by,updated_by,version)
+                    VALUES(91005,91102,'CC-ERP','客户','123','地址','OPEN',91002,91004,91002,3)
+                    """);
+            db.update("""
+                    INSERT INTO erp_sales_fulfillment_order(id,company_id,crm_sales_order_id,order_no,
+                            customer_name_snapshot,salesperson_user_id,created_by,updated_by)
+                    VALUES(91005,91102,91005,'CC-SO','客户',91004,91002,91002)
+                    """);
+            db.update("""
+                    INSERT INTO erp_sales_return(id,company_id,order_id,return_no,status,reason,created_by)
+                    VALUES(91005,91102,91005,'CC-RT','RECEIVED','退货原因',91004)
+                    """);
+            for (String kind:List.of("LEAVE","CORRECTION","PROFILE","SALES","ERP","RETURN")) {
+                String ref=UUID.randomUUID().toString();
+                int rev=Set.of("SALES","ERP").contains(kind)?2:0;
+                ApprovalCopies.save(db,applicant,kind,91005,rev,List.of(91002L));
+                db.update("""
+                        UPDATE approval_cc_recipient SET ref=?,status='SENT',approved_at=NOW()
+                        WHERE company_id=91102 AND kind=? AND document_id=91005
+                        """,ref,kind);
+                var result=refs.detail(login,ref);
+                assertEquals(true,result.get("ccOnly"));
+                assertEquals(kind,((Map<?,?>)result.get("task")).get("type"));
+                assertFalse(result.toString().contains("unrelated-field"));
+                assertThrows(ManagementException.class,()->refs.detail(applicant,ref));
+                assertThrows(ManagementException.class,()->refs.decide(login,ref,new Decision(true,"",0,"APPROVED")));
+                if (kind.equals("PROFILE")) {
+                    var data = (Map<?,?>) result.get("data");
+                    assertEquals(Map.of("gender","FEMALE","idNumber","**************5678",
+                            "emergencyContactPhone","*******1111"),data.get("beforeData"));
+                    assertEquals(Map.of("gender","MALE","idNumber","**************5679",
+                            "emergencyContactPhone","*******2222"),data.get("afterData"));
+                    assertTrue(db.queryForObject("SELECT after_data FROM hr_employee_profile_change_request WHERE id=91005",
+                            String.class).contains("223456789012345679"));
+                }
+                if (kind.equals("SALES")) {
+                    db.update("UPDATE crm_sales_order SET version=4 WHERE id=91005");
+                    assertThrows(ManagementException.class,()->refs.detail(login,ref));
+                }
+            }
+        });
+    }
+
+    @Test
     void companySwitchAndNudgesUseTheCurrentNodeAndRecipientAccount() {
         scenario(() -> {
             var users = new UserAccountRepository(db, "XINHE");
